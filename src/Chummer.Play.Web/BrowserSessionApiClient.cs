@@ -1,10 +1,14 @@
 using System.Net.Http.Json;
 using System.Net;
+using System.Text.Json;
 using Chummer.Play.Core.Application;
+using Chummer.Play.Core.Offline;
 using Chummer.Play.Core.PlayApi;
 using Chummer.Play.Core.Sync;
 
 namespace Chummer.Play.Web;
+
+public sealed record PlayQueueSyncResponse(PlaySyncResponse Response, PlayQueueSnapshot? QueueSnapshot);
 
 public sealed class BrowserSessionApiClient
 {
@@ -89,14 +93,41 @@ public sealed class BrowserSessionApiClient
             ?? throw new InvalidOperationException("Play observe response was empty.");
     }
 
+    public async Task<PlayTurnCompanionQueueStatusResponse> GetQueueStatusAsync(
+        string sessionId, PlaySurfaceRole role, string? deviceId = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        var route = $"/api/play/turn-companion/{Uri.EscapeDataString(sessionId)}/queue-status?role={Uri.EscapeDataString(role.ToString())}";
+        if (deviceId is not null)
+            route += $"&deviceId={Uri.EscapeDataString(deviceId)}";
+        return await _httpClient.GetFromJsonAsync<PlayTurnCompanionQueueStatusResponse>(route, cancellationToken)
+            ?? throw new InvalidOperationException("Companion queue status was empty.");
+    }
+
+    /// <summary>
+    /// A legacy request has no queue identity. An unconfirmed write returns a stale response.
+    /// Use GetQueueStatusAsync for review and SyncQueueSnapshotAsync for an explicit acknowledgement.
+    /// </summary>
     public async Task<PlaySyncResponse> SyncAsync(PlaySyncRequest request, CancellationToken cancellationToken = default)
+        => (await SyncQueueSnapshotAsync(request, null, cancellationToken)).Response;
+
+    public async Task<PlayQueueSyncResponse> SyncQueueSnapshotAsync(
+        PlaySyncRequest request, PlayQueueSnapshot? snapshot, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        using var response = await _httpClient.PostAsJsonAsync(PlayApiRoutes.Sync, request, cancellationToken);
+        using var message = new HttpRequestMessage(HttpMethod.Post, PlayApiRoutes.Sync) { Content = JsonContent.Create(request) };
+        if (snapshot is not null) message.Headers.Add("X-Play-Queue-Snapshot", snapshot.Token);
+        using var response = await _httpClient.SendAsync(message, cancellationToken);
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<PlaySyncResponse>(cancellationToken: cancellationToken)
+        using var json = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken: cancellationToken)
             ?? throw new InvalidOperationException("Play sync response was empty.");
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var result = json.RootElement.Deserialize<PlaySyncResponse>(options)
+            ?? throw new InvalidOperationException("Play sync response was empty.");
+        var reference = json.RootElement.TryGetProperty("queueSnapshot", out var value)
+            ? value.Deserialize<PlayQueueSnapshot>(options) : null;
+        return new PlayQueueSyncResponse(result, reference);
     }
 
     public async Task<PlayQuickActionResponse> ExecuteQuickActionAsync(

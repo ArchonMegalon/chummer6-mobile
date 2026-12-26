@@ -14,6 +14,8 @@ public sealed record PlayTurnCompanionReplayRequest(
     IReadOnlyList<PlayReplayEvent>? IdentifiedEvents = null
 );
 
+public sealed record PlayTurnCompanionAcknowledgementRequest(PlayQueueSnapshot? QueueSnapshot = null);
+
 public sealed record PlayTurnCompanionQueueStatusResponse(
     bool Accepted,
     bool Stale,
@@ -25,7 +27,8 @@ public sealed record PlayTurnCompanionQueueStatusResponse(
     PlayTurnSyncSurface Sync,
     bool RetrySafe = false,
     string? AcknowledgedBatchId = null,
-    IReadOnlyList<string>? AcknowledgedEventIds = null
+    IReadOnlyList<string>? AcknowledgedEventIds = null,
+    PlayQueueSnapshot? QueueSnapshot = null
 );
 
 public sealed class PlayTurnCompanionService
@@ -276,7 +279,8 @@ public sealed class PlayTurnCompanionService
         string sessionId,
         PlaySurfaceRole role,
         string? deviceId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        PlayTurnCompanionAcknowledgementRequest? request = null)
     {
         if (role == PlaySurfaceRole.Observer)
         {
@@ -298,34 +302,44 @@ public sealed class PlayTurnCompanionService
                 _eventLogStore,
                 _offlineCacheService,
                 cancellationToken);
-            if (resumeState.Ledger.PendingEvents.Count == 0)
+            if (request?.QueueSnapshot is null || string.IsNullOrWhiteSpace(request.QueueSnapshot.Token)
+                || request.QueueSnapshot.LastKnownSequence < 0 || request.QueueSnapshot.PendingEventCount < 0
+                || _offlineQueueService is not IPlayQueueSnapshotService snapshotQueue)
             {
                 return await BuildQueueStatusResponseAsync(
                     sessionId,
                     role,
-                    accepted: true,
-                    stale: false,
-                    message: "Server replay queue is already empty.",
+                    accepted: false,
+                    stale: true,
+                    message: "Queue acknowledgement requires a confirmed snapshot. Refresh queue status before confirming sync.",
                     acceptedEventCount: 0,
                     deviceId,
                     cancellationToken);
             }
 
-            long appliedThroughSequence = Math.Max(
-                resumeState.Ledger.LastKnownSequence,
-                resumeState.Checkpoint?.AppliedThroughSequence ?? 0);
-            OfflineQueueSyncResult result = await _offlineQueueService.SyncReplayAsync(
+            var reference = request.QueueSnapshot;
+            if (reference.PendingEventCount != resumeState.Ledger.PendingEvents.Count)
+                return await BuildQueueStatusResponseAsync(sessionId, role, false, true,
+                    "Queue snapshot changed. Pending work was retained; refresh before confirming sync.",
+                    0, deviceId, cancellationToken);
+
+            PlayQueueSyncResult sync = await snapshotQueue.SyncSnapshotAsync(
                 new PlaySyncRequest(
-                    new EngineSessionCursor(resumeState.Session, appliedThroughSequence),
+                    new EngineSessionCursor(resumeState.Session, reference.LastKnownSequence),
                     resumeState.Ledger.PendingEvents),
+                reference.Token,
                 cancellationToken);
+            OfflineQueueSyncResult result = sync.Result;
+            bool snapshotRejected = !sync.SnapshotMatched;
 
             return await BuildQueueStatusResponseAsync(
                 sessionId,
                 role,
-                accepted: true,
-                stale: false,
-                message: $"Acknowledged {result.AcceptedEventCount} queued server event(s) after reconnect confirmation.",
+                accepted: !snapshotRejected,
+                stale: snapshotRejected,
+                message: snapshotRejected
+                    ? "Queue acknowledgement could not identify this pending snapshot. Pending work was retained; refresh before confirming sync."
+                    : $"Acknowledged {result.AcceptedEventCount} queued server event(s) after reconnect confirmation.",
                 acceptedEventCount: result.AcceptedEventCount,
                 deviceId,
                 cancellationToken);
@@ -436,15 +450,18 @@ public sealed class PlayTurnCompanionService
         PlayTurnCompanionProjection projection = PlayTurnCompanionProjector.Project(
             context,
             await GetOrCreateStateAsync(sessionId, role, deviceId, cancellationToken));
+        var snapshot = role == PlaySurfaceRole.Observer ? null
+            : await _eventLogStore.GetQueueSnapshotAsync(sessionId, cancellationToken);
         return new PlayTurnCompanionQueueStatusResponse(
             accepted,
             stale,
             message,
             acceptedEventCount,
-            context.PendingQueueCount,
+            snapshot?.PendingEventCount ?? context.PendingQueueCount,
             projection.CurrentSceneSummary,
             projection.Trust,
-            projection.Sync);
+            projection.Sync,
+            QueueSnapshot: snapshot);
     }
 
     private static IReadOnlyList<string> NormalizeReplayEvents(

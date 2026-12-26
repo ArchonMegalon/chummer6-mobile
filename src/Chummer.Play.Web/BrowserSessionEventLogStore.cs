@@ -1,10 +1,13 @@
 using Chummer.Play.Core.Offline;
+using Chummer.Play.Core.PlayApi;
+using System.Collections.Concurrent;
 using Chummer.Play.Web.BrowserState;
 
 namespace Chummer.Play.Web;
 
 public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> LedgerLocks = new(StringComparer.Ordinal);
     private readonly IBrowserKeyValueStore _browserStore;
 
     public BrowserSessionEventLogStore(IBrowserKeyValueStore browserStore)
@@ -12,7 +15,89 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         _browserStore = browserStore;
     }
 
-    public async Task<OfflineLedgerEnvelope> GetOrCreateAsync(
+    private static async Task<T> WithLedgerLockAsync<T>(
+        string sessionId, Func<Task<T>> operation, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        var ledgerLock = LedgerLocks.GetOrAdd(sessionId, _ => new SemaphoreSlim(1, 1));
+        await ledgerLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await operation();
+        }
+        finally
+        {
+            ledgerLock.Release();
+        }
+    }
+
+    public async Task<(OfflineLedgerEnvelope Ledger, int AcceptedEventCount)> AcknowledgePendingEventsAsync(
+        PlaySyncRequest request, CancellationToken cancellationToken = default)
+    {
+        var result = await AcknowledgeQueueSnapshotAsync(request, null, cancellationToken);
+        return (result.Ledger, result.AcceptedEventCount);
+    }
+
+    public Task<PlayQueueSnapshot?> GetQueueSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync<PlayQueueSnapshot?>(sessionId, async () =>
+        {
+            var ledger = await GetValidatedExistingAsync(sessionId, cancellationToken);
+            return ledger is null ? null : ToSnapshot(await EnsureSnapshotStateAsync(ledger, cancellationToken));
+        }, cancellationToken);
+
+    public Task<PlayQueueAcknowledgement> AcknowledgeQueueSnapshotAsync(
+        PlaySyncRequest request, string? snapshotToken, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Cursor);
+        ArgumentNullException.ThrowIfNull(request.Cursor.Session);
+        ArgumentNullException.ThrowIfNull(request.PendingEvents);
+        if (request.Cursor.AppliedThroughSequence < 0)
+            throw new ArgumentOutOfRangeException(nameof(request));
+        var pendingEvents = request.PendingEvents.ToArray();
+        if (pendingEvents.Any(string.IsNullOrWhiteSpace))
+            throw new ArgumentException("Pending events cannot contain blank values.", nameof(request));
+        var snapshot = new PlaySyncRequest(request.Cursor, pendingEvents);
+        var session = snapshot.Cursor.Session;
+
+        return WithLedgerLockAsync(session.SessionId, async () =>
+        {
+            var current = await GetValidatedExistingAsync(session.SessionId, cancellationToken)
+                ?? await GetOrCreateLockedAsync(session.SessionId, session.SceneId, session.SceneRevision,
+                    session.RuntimeFingerprint, cancellationToken);
+            if (!SessionLineage.IsLedgerAligned(current, session.SessionId, session.SceneId,
+                session.SceneRevision, session.RuntimeFingerprint))
+                throw new InvalidOperationException("Queue acknowledgement lost lineage alignment.");
+
+            var stored = await EnsureSnapshotStateAsync(current, cancellationToken);
+            if (string.IsNullOrWhiteSpace(snapshotToken)
+                || !StringComparer.Ordinal.Equals(snapshotToken, stored.QueueSnapshotToken)
+                || !SessionLineage.IsQueueSnapshotCurrent(snapshot, current))
+                return new PlayQueueAcknowledgement(current, 0, false, ToSnapshot(stored));
+
+            var accepted = 0;
+            while (accepted < pendingEvents.Length &&
+                StringComparer.Ordinal.Equals(pendingEvents[accepted], current.PendingEvents[accepted]))
+                accepted++;
+            if (accepted == 0)
+                return new PlayQueueAcknowledgement(current, 0, pendingEvents.Length == 0, ToSnapshot(stored));
+
+            // Comparison and trim share the lock with every ledger mutation, including
+            // direct legacy appends and lineage resets, across store instances.
+            var updated = await AcknowledgePendingEventsLockedAsync(session.SessionId, accepted, cancellationToken);
+            return new PlayQueueAcknowledgement(updated, accepted, true,
+                ToSnapshot((await ReadReplayStateAsync(session.SessionId, cancellationToken))!));
+        }, cancellationToken);
+    }
+
+    public Task<OfflineLedgerEnvelope> GetOrCreateAsync(
+        string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
+        CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync(sessionId,
+            () => GetOrCreateLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint, cancellationToken),
+            cancellationToken);
+
+    private async Task<OfflineLedgerEnvelope> GetOrCreateLockedAsync(
         string sessionId,
         string sceneId,
         string sceneRevision,
@@ -41,7 +126,7 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
             }
 
             var reset = CreateLedger(sessionId, sceneId, sceneRevision, runtimeFingerprint);
-            await SaveLedgerAsync(reset, cancellationToken);
+            await SaveLedgerAsync(reset, cancellationToken, syncVersionAmbiguous: false);
             return reset;
         }
 
@@ -60,7 +145,14 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         return GetValidatedExistingAsync(sessionId, cancellationToken);
     }
 
-    public async Task<OfflineLedgerEnvelope> AppendPendingEventsAsync(
+    public Task<OfflineLedgerEnvelope> AppendPendingEventsAsync(
+        string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
+        IEnumerable<string> pendingEvents, long lastKnownSequence, CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync(sessionId,
+            () => AppendPendingEventsLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint,
+                pendingEvents, lastKnownSequence, cancellationToken), cancellationToken);
+
+    private async Task<OfflineLedgerEnvelope> AppendPendingEventsLockedAsync(
         string sessionId,
         string sceneId,
         string sceneRevision,
@@ -94,7 +186,7 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
             }
         }
 
-        var current = await GetOrCreateAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint, cancellationToken);
+        var current = await GetOrCreateLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint, cancellationToken);
         if (lastKnownSequence < current.LastKnownSequence)
         {
             throw new InvalidOperationException(
@@ -112,11 +204,19 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
             UpdatedAtUtc = DateTimeOffset.UtcNow,
         };
 
-        await SaveLedgerAsync(updated, cancellationToken);
+        // Legacy writers may append at the same sequence. Keep accepting their data,
+        // but that sequence can no longer identify a snapshot for text-only settlement.
+        await SaveLedgerAsync(updated, cancellationToken,
+            syncVersionAmbiguous: lastKnownSequence == current.LastKnownSequence);
         return updated;
     }
 
-    public async Task<OfflineLedgerEnvelope> AcknowledgePendingEventsAsync(
+    public Task<OfflineLedgerEnvelope> AcknowledgePendingEventsAsync(
+        string sessionId, int acceptedEventCount, CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync(sessionId,
+            () => AcknowledgePendingEventsLockedAsync(sessionId, acceptedEventCount, cancellationToken), cancellationToken);
+
+    private async Task<OfflineLedgerEnvelope> AcknowledgePendingEventsLockedAsync(
         string sessionId,
         int acceptedEventCount,
         CancellationToken cancellationToken = default
@@ -175,7 +275,14 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         return existing;
     }
 
-    public async Task<OfflineLedgerEnvelope> AppendReplayBatchAsync(
+    public Task<OfflineLedgerEnvelope> AppendReplayBatchAsync(
+        string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
+        string scope, PlayReplayBatch batch, long appliedThroughSequence, CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync(sessionId,
+            () => AppendReplayBatchLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint,
+                scope, batch, appliedThroughSequence, cancellationToken), cancellationToken);
+
+    private async Task<OfflineLedgerEnvelope> AppendReplayBatchLockedAsync(
         string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
         string scope, PlayReplayBatch batch, long appliedThroughSequence,
         CancellationToken cancellationToken = default)
@@ -188,7 +295,7 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         }
 
         batch = batch with { Events = batch.Events.ToArray() };
-        var current = await GetOrCreateAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint, cancellationToken);
+        var current = await GetOrCreateLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint, cancellationToken);
         var stored = await ReadReplayStateAsync(sessionId, cancellationToken);
         var receipts = stored?.ReplayBatches ?? Array.Empty<ScopedReplayBatch>();
         var priorBatch = receipts.FirstOrDefault(item => item.Scope == scope && item.Batch.BatchId == batch.BatchId);
@@ -223,7 +330,9 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
             UpdatedAtUtc = DateTimeOffset.UtcNow
         };
         await _browserStore.SetAsync(PlayBrowserStateKeys.Ledger(sessionId), new ReplayLedgerState(
-            1, updated, receipts.Append(new ScopedReplayBatch(scope, batch)).ToArray()), cancellationToken);
+            1, updated, receipts.Append(new ScopedReplayBatch(scope, batch)).ToArray(),
+                SyncVersionAmbiguous: added.Length == 0 && (stored?.SyncVersionAmbiguous ?? true),
+                QueueSnapshotToken: added.Length == 0 ? stored?.QueueSnapshotToken ?? NewSnapshotToken() : NewSnapshotToken()), cancellationToken);
         return updated;
     }
 
@@ -250,7 +359,8 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         }
 
         if (stored.ReplayFormatVersion != 1 || stored.Ledger is null || !IsLedgerValid(stored.Ledger)
-            || stored.Ledger.SessionId != sessionId || stored.ReplayBatches is null)
+            || stored.Ledger.SessionId != sessionId || stored.ReplayBatches is null
+            || (stored.QueueSnapshotToken is not null && !Guid.TryParseExact(stored.QueueSnapshotToken, "N", out _)))
         {
             throw MalformedLedger(sessionId);
         }
@@ -286,14 +396,36 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         return stored?.Ledger ?? await _browserStore.GetAsync<OfflineLedgerEnvelope>(PlayBrowserStateKeys.Ledger(sessionId), cancellationToken);
     }
 
-    private async Task SaveLedgerAsync(OfflineLedgerEnvelope ledger, CancellationToken cancellationToken)
+    private async Task SaveLedgerAsync(
+        OfflineLedgerEnvelope ledger, CancellationToken cancellationToken, bool? syncVersionAmbiguous = null)
     {
         var stored = await ReadReplayStateAsync(ledger.SessionId, cancellationToken);
-        if (stored is null)
-            await _browserStore.SetAsync(PlayBrowserStateKeys.Ledger(ledger.SessionId), ledger, cancellationToken);
-        else
-            await _browserStore.SetAsync(PlayBrowserStateKeys.Ledger(ledger.SessionId), stored with { Ledger = ledger }, cancellationToken);
+        var updated = (stored ?? new ReplayLedgerState(1, ledger, Array.Empty<ScopedReplayBatch>())) with
+        {
+            Ledger = ledger,
+            SyncVersionAmbiguous = syncVersionAmbiguous ?? stored?.SyncVersionAmbiguous ?? true,
+            QueueSnapshotToken = NewSnapshotToken()
+        };
+        await _browserStore.SetAsync(PlayBrowserStateKeys.Ledger(ledger.SessionId), updated, cancellationToken);
     }
+
+    // Called only under the ledger mutation lock. Migration changes no event or
+    // sync provenance and never guesses identities for pre-upgrade text.
+    private async Task<ReplayLedgerState> EnsureSnapshotStateAsync(
+        OfflineLedgerEnvelope ledger, CancellationToken cancellationToken)
+    {
+        var stored = await ReadReplayStateAsync(ledger.SessionId, cancellationToken)
+            ?? new ReplayLedgerState(1, ledger, Array.Empty<ScopedReplayBatch>());
+        if (stored.QueueSnapshotToken is not null) return stored;
+        var upgraded = stored with { QueueSnapshotToken = NewSnapshotToken() };
+        await _browserStore.SetAsync(PlayBrowserStateKeys.Ledger(ledger.SessionId), upgraded, cancellationToken);
+        return upgraded;
+    }
+
+    private static string NewSnapshotToken() => Guid.NewGuid().ToString("N");
+
+    private static PlayQueueSnapshot ToSnapshot(ReplayLedgerState stored)
+        => new(stored.QueueSnapshotToken!, stored.Ledger.LastKnownSequence, stored.Ledger.PendingEvents.Count);
 
     private async Task EnsureLedgerMissingAsync(string sessionId, string key, CancellationToken cancellationToken)
     {
