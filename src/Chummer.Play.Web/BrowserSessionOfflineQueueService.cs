@@ -6,7 +6,7 @@ using System.Collections.Concurrent;
 namespace Chummer.Play.Web;
 
 public sealed class BrowserSessionOfflineQueueService
-    : IPlayOfflineQueueService
+    : IPlayOfflineQueueService, IPlayQueueSnapshotService
 {
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> SessionEnqueueLocks = new(StringComparer.Ordinal);
     private readonly IPlayEventLogStore _eventLogStore;
@@ -108,6 +108,10 @@ public sealed class BrowserSessionOfflineQueueService
         PlaySyncRequest request,
         CancellationToken cancellationToken = default
     )
+        => (await SyncSnapshotAsync(request, null, cancellationToken)).Result;
+
+    public async Task<PlayQueueSyncResult> SyncSnapshotAsync(
+        PlaySyncRequest request, string? snapshotToken, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateCursor(request.Cursor, nameof(request.Cursor));
@@ -119,20 +123,11 @@ public sealed class BrowserSessionOfflineQueueService
         try
         {
             await EnsureStoredLineageAlignedAsync(requestSession, cancellationToken);
-            var currentLedger = await _eventLogStore.GetOrCreateAsync(
-                requestSession.SessionId,
-                requestSession.SceneId,
-                requestSession.SceneRevision,
-                requestSession.RuntimeFingerprint,
-                cancellationToken
-            );
-            var acceptedEventCount = CountAcceptedEventPrefix(request.PendingEvents, currentLedger.PendingEvents);
-            var acknowledgedLedger = await _eventLogStore.AcknowledgePendingEventsAsync(
-                requestSession.SessionId,
-                acceptedEventCount,
-                cancellationToken
-            );
-            var nextSequence = Math.Max(request.Cursor.AppliedThroughSequence, acknowledgedLedger.LastKnownSequence);
+            var acknowledgement = await _eventLogStore.AcknowledgeQueueSnapshotAsync(
+                request, snapshotToken, cancellationToken);
+            var acknowledgedLedger = acknowledgement.Ledger;
+            var previousCheckpoint = await _offlineCacheService.GetCheckpointAsync(requestSession.SessionId, cancellationToken);
+            var nextSequence = Math.Max(acknowledgedLedger.LastKnownSequence, previousCheckpoint?.AppliedThroughSequence ?? 0);
             var checkpoint = new SyncCheckpoint(
                 requestSession.SessionId,
                 requestSession.SceneId,
@@ -143,7 +138,9 @@ public sealed class BrowserSessionOfflineQueueService
             );
             await _offlineCacheService.SetCheckpointAsync(checkpoint, cancellationToken);
 
-            return new OfflineQueueSyncResult(acknowledgedLedger, checkpoint, nextSequence, acceptedEventCount);
+            return new PlayQueueSyncResult(
+                new OfflineQueueSyncResult(acknowledgedLedger, checkpoint, acknowledgedLedger.LastKnownSequence,
+                    acknowledgement.AcceptedEventCount), acknowledgement.SnapshotMatched, acknowledgement.Snapshot);
         }
         finally
         {
@@ -164,23 +161,6 @@ public sealed class BrowserSessionOfflineQueueService
                 $"Stored lineage is stale for session '{session.SessionId}'. Reconnect before mutating the offline queue."
             );
         }
-    }
-
-    private static int CountAcceptedEventPrefix(IReadOnlyList<string> requestedPendingEvents, IReadOnlyList<string> ledgerPendingEvents)
-    {
-        var max = Math.Min(requestedPendingEvents.Count, ledgerPendingEvents.Count);
-        var accepted = 0;
-        for (var i = 0; i < max; i++)
-        {
-            if (!StringComparer.Ordinal.Equals(requestedPendingEvents[i], ledgerPendingEvents[i]))
-            {
-                break;
-            }
-
-            accepted++;
-        }
-
-        return accepted;
     }
 
     private static void ValidatePendingEvents(IReadOnlyList<string>? pendingEvents)

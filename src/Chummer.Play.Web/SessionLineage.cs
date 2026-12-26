@@ -6,6 +6,13 @@ namespace Chummer.Play.Web;
 
 public static class SessionLineage
 {
+    // Enqueue advances the sequence; acknowledgement shrinks the pending suffix.
+    // Both are needed to distinguish a complete snapshot from an old partial ack.
+    // The durable opaque token is checked separately, including for legacy data.
+    internal static bool IsQueueSnapshotCurrent(PlaySyncRequest request, OfflineLedgerEnvelope ledger)
+        => request.Cursor.AppliedThroughSequence == ledger.LastKnownSequence
+            && request.PendingEvents.Count == ledger.PendingEvents.Count;
+
     public static bool IsStoredLineageAligned(
         EngineSessionEnvelope session,
         SyncCheckpoint? checkpoint,

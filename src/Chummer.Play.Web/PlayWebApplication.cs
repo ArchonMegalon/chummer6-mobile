@@ -147,9 +147,10 @@ public static class PlayWebApplication
                 string sessionId,
                 PlaySurfaceRole role,
                 string? deviceId,
+                PlayTurnCompanionAcknowledgementRequest? request,
                 PlayTurnCompanionService turnCompanionService,
                 CancellationToken cancellationToken) =>
-                Results.Json(await turnCompanionService.AcknowledgePendingQueueAsync(sessionId, role, deviceId, cancellationToken))
+                Results.Json(await turnCompanionService.AcknowledgePendingQueueAsync(sessionId, role, deviceId, cancellationToken, request))
         );
         app.MapGet(
             PlayApiRoutes.Bootstrap,
@@ -473,6 +474,7 @@ public static class PlayWebApplication
         app.MapPost(
             PlayApiRoutes.Sync,
             (PlaySyncRequest request,
+                [Microsoft.AspNetCore.Mvc.FromHeader(Name = "X-Play-Queue-Snapshot")] string? snapshotToken,
                 IPlayOfflineCacheService offlineCacheService,
                 IPlayEventLogStore eventLogStore,
                 IPlayOfflineQueueService offlineQueueService,
@@ -482,7 +484,8 @@ public static class PlayWebApplication
                     offlineCacheService,
                     eventLogStore,
                     offlineQueueService,
-                    cancellationToken
+                    cancellationToken,
+                    snapshotToken
                 )
         );
         app.MapRazorComponents<App>()

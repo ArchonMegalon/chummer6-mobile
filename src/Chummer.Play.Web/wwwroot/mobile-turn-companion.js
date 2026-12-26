@@ -115,6 +115,8 @@
       manualGlitch: false,
       localReplayQueue: [],
       pendingReplayBatch: null,
+      queueSnapshot: null,
+      pendingQueueAcknowledgement: null,
       continuityPayload: null,
       serviceWorkerStatus: "Checking service worker and install cache posture for this shell.",
       installPromptEvent: null,
@@ -606,6 +608,8 @@
     if (client) {
       client.localReplayQueue = [];
       client.pendingReplayBatch = null;
+      client.queueSnapshot = null;
+      client.pendingQueueAcknowledgement = null;
       client.continuityPayload = null;
       client.visibleHandoffUrl = "";
       client.ownerRouteShareStatus = "";
@@ -1203,7 +1207,10 @@
     renderQueueActionGrid(client, sync.quickActions || []);
 
     setButtonDisabled("turn-replay-local-button", client.networkBusy || !projection.canMutate || client.localReplayQueue.length === 0 || !navigator.onLine);
-    setButtonDisabled("turn-ack-server-button", client.networkBusy || !projection.canMutate || (projection.pendingQueueCount || 0) === 0 || !navigator.onLine);
+    var needsQueueSnapshot = !client.pendingQueueAcknowledgement && !client.queueSnapshot;
+    setButtonText("turn-ack-server-button", needsQueueSnapshot ? "Refresh queue status" : "Confirm server sync");
+    setButtonDisabled("turn-ack-server-button", client.networkBusy || !projection.canMutate
+      || (!needsQueueSnapshot && (projection.pendingQueueCount || 0) === 0) || !navigator.onLine);
   }
 
   function updateRoleLinks(client) {
@@ -1403,37 +1410,62 @@
   }
 
   async function acknowledgeServerQueue(client) {
+    if (client.networkBusy) return;
+    if (!navigator.onLine) {
+      client.statusMessage = "Reconnect first, then refresh or acknowledge the queued server events.";
+      render(client);
+      return;
+    }
+    if (!client.pendingQueueAcknowledgement && !client.queueSnapshot) {
+      // Reading status is not confirmation: ACK always needs another explicit action.
+      await refreshQueueStatus(client, "Refreshing queue status before confirmation.");
+      return;
+    }
     if ((client.projection.pendingQueueCount || 0) === 0) {
       client.statusMessage = "Server replay queue is already empty.";
       render(client);
       return;
     }
 
-    if (!navigator.onLine) {
-      client.statusMessage = "Reconnect first, then acknowledge the queued server events.";
-      render(client);
-      return;
+    if (!client.pendingQueueAcknowledgement) {
+      client.pendingQueueAcknowledgement = Object.freeze({
+        queueSnapshot: Object.freeze({
+          token: client.queueSnapshot.token,
+          lastKnownSequence: client.queueSnapshot.lastKnownSequence,
+          pendingEventCount: client.queueSnapshot.pendingEventCount
+        })
+      });
     }
-
+    var submitted = client.pendingQueueAcknowledgement;
     client.networkBusy = true;
     client.statusMessage = "Acknowledging the queued server events after reconnect confirmation.";
     render(client);
 
     try {
       var response = await fetch(acknowledgeRoute(client.sessionId, client.roleName, client.deviceId), {
-        method: "POST"
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(submitted)
       });
       var payload = parseJson(await response.text());
-      if (!response.ok || !payload) {
+      if (client.pendingQueueAcknowledgement !== submitted) return;
+      if (!response.ok || !payload || typeof payload.accepted !== "boolean" || typeof payload.stale !== "boolean") {
         throw new Error("acknowledge_failed");
       }
 
       applyServerQueueStatus(client, payload);
-      await refreshClaimedDeviceStatus(client);
-      client.statusMessage = payload.message || "Queue acknowledgement completed.";
+      client.pendingQueueAcknowledgement = null;
+      client.statusMessage = payload.message || (payload.accepted && !payload.stale
+        ? "Queue acknowledgement completed." : "Queue snapshot changed. Pending work was retained; refresh before confirming sync.");
+      try {
+        await refreshClaimedDeviceStatus(client);
+      } catch (error) {
+        void error;
+        client.statusMessage += " Device-status refresh failed; the queue result above is confirmed.";
+      }
     } catch (error) {
       void error;
-      client.statusMessage = "Queue acknowledgement failed before the owner lane could confirm sync.";
+      client.statusMessage = "Queue confirmation unavailable. Retry will submit the same confirmed snapshot.";
     } finally {
       client.networkBusy = false;
       render(client);
@@ -1441,6 +1473,12 @@
   }
 
   function applyServerQueueStatus(client, payload) {
+    var snapshot = payload.queueSnapshot;
+    client.queueSnapshot = snapshot && typeof snapshot.token === "string" && snapshot.token.length > 0
+      && Number.isSafeInteger(snapshot.lastKnownSequence) && snapshot.lastKnownSequence >= 0
+      && Number.isSafeInteger(snapshot.pendingEventCount) && snapshot.pendingEventCount >= 0
+      ? Object.freeze({ token: snapshot.token, lastKnownSequence: snapshot.lastKnownSequence,
+          pendingEventCount: snapshot.pendingEventCount }) : null;
     if (typeof payload.pendingQueueCount === "number") {
       client.projection.pendingQueueCount = payload.pendingQueueCount;
     }
@@ -1471,8 +1509,16 @@
       }
 
       applyServerQueueStatus(client, payload);
-      await refreshClaimedDeviceStatus(client);
-      client.statusMessage = payload.message || "Queue status refreshed.";
+      client.statusMessage = client.queueSnapshot
+        ? payload.message || "Queue status refreshed. Confirm server sync separately."
+        : "Queue snapshot unavailable. Refresh queue status before confirming server sync.";
+      render(client);
+      try {
+        await refreshClaimedDeviceStatus(client);
+      } catch (error) {
+        void error;
+        client.statusMessage += " Device-status refresh failed; the queue status above was retained.";
+      }
     } catch (error) {
       void error;
       client.statusMessage = "Queue status refresh failed. Local tracking stays available in this open tab until the page closes or reloads.";

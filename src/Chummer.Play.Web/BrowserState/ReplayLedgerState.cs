@@ -7,6 +7,8 @@ namespace Chummer.Play.Web.BrowserState;
 internal sealed record ReplayLedgerState(
     int ReplayFormatVersion,
     OfflineLedgerEnvelope Ledger,
-    IReadOnlyList<ScopedReplayBatch> ReplayBatches);
+    IReadOnlyList<ScopedReplayBatch> ReplayBatches,
+    bool SyncVersionAmbiguous = true,
+    string? QueueSnapshotToken = null);
 
 internal sealed record ScopedReplayBatch(string Scope, PlayReplayBatch Batch);

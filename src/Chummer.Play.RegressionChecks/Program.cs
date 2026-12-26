@@ -1306,12 +1306,12 @@ static async Task VerifySyncPrefixAcknowledgementAsync()
     var session = new EngineSessionEnvelope("session-d", "scene-a", "scene-r1", "runtime-a");
 
     await store.AppendPendingEventsAsync(session.SessionId, session.SceneId, session.SceneRevision, session.RuntimeFingerprint, ["evt-1", "evt-2", "evt-3"], 3);
-    var result = await queue.SyncReplayAsync(
+    var result = (await queue.SyncSnapshotAsync(
         new PlaySyncRequest(
             new EngineSessionCursor(session, 3),
             ["evt-1", "evt-x", "evt-3"]
-        )
-    );
+        ), (await store.GetQueueSnapshotAsync(session.SessionId))!.Token
+    )).Result;
 
     Assert(result.AcceptedEventCount == 1, "sync acknowledgement must trim only contiguous accepted prefixes");
     Assert(result.Ledger.PendingEvents.Count == 2, "sync acknowledgement must keep non-prefix pending events");
@@ -1328,14 +1328,15 @@ static async Task VerifySyncPreservesNewerLedgerSequenceAsync()
     var session = new EngineSessionEnvelope("session-sync-sequence", "scene-a", "scene-r1", "runtime-a");
 
     await store.AppendPendingEventsAsync(session.SessionId, session.SceneId, session.SceneRevision, session.RuntimeFingerprint, ["evt-1"], 5);
-    var syncResult = await queue.SyncReplayAsync(
+    var syncResult = (await queue.SyncSnapshotAsync(
         new PlaySyncRequest(
             new EngineSessionCursor(session, 2),
             ["evt-1"]
-        )
-    );
+        ), (await store.GetQueueSnapshotAsync(session.SessionId))!.Token
+    )).Result;
 
-    Assert(syncResult.AcceptedEventCount == 1, "sync must acknowledge the accepted pending event");
+    Assert(syncResult.AcceptedEventCount == 0, "an older sequence must not acknowledge newer pending events by text");
+    Assert(syncResult.Ledger.PendingEvents.SequenceEqual(["evt-1"]), "stale acknowledgement must preserve the newer event");
     Assert(syncResult.AppliedThroughSequence == 5, "sync must preserve the newer stored ledger sequence");
 
     var checkpoint = await cache.GetCheckpointAsync(session.SessionId);
@@ -2808,7 +2809,8 @@ static async Task VerifyTurnCompanionReplayQueueRoundTripsAsync()
 
         var acknowledgeResponse = await service.AcknowledgePendingQueueAsync(
             sessionId,
-            PlaySurfaceRole.Player);
+            PlaySurfaceRole.Player,
+            request: new(replayResponse.QueueSnapshot));
 
         Assert(acknowledgeResponse.Accepted, "turn companion acknowledgement route must accept current queued events");
         Assert(acknowledgeResponse.AcceptedEventCount == 2, "turn companion acknowledgement route must report the acknowledged event count");
@@ -3596,9 +3598,10 @@ static async Task VerifyReconnectLineageTransitionContinuityAsync()
     );
 
     var enqueueResult = await queue.EnqueueAsync(new EngineSessionCursor(effectiveSession, reconnectCheckpoint.AppliedThroughSequence), "evt-new");
-    var syncResult = await queue.SyncReplayAsync(
-        new PlaySyncRequest(new EngineSessionCursor(effectiveSession, enqueueResult.AppliedThroughSequence), ["evt-new"])
-    );
+    var syncResult = (await queue.SyncSnapshotAsync(
+        new PlaySyncRequest(new EngineSessionCursor(effectiveSession, enqueueResult.AppliedThroughSequence), ["evt-new"]),
+        (await store.GetQueueSnapshotAsync(sessionId))!.Token
+    )).Result;
     Assert(syncResult.AcceptedEventCount == 1, "sync should continue on the new lineage after reconnect realignment");
 }
 
@@ -3693,7 +3696,8 @@ static async Task VerifyStoredLineageStaleResponsesAsync()
             offlineCacheService,
             store,
             offlineQueueService,
-            CancellationToken.None
+            CancellationToken.None,
+            (await store.GetQueueSnapshotAsync(sessionId))!.Token
         );
         var recoveredSync = await ExecuteResultAsync<PlaySyncResponse>(recoveredResult);
         Assert(recoveredSync.Accepted, "retrying sync with the stored stale checkpoint lineage must recover");

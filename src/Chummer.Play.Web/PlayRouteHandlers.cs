@@ -429,7 +429,8 @@ public static class PlayRouteHandlers
         IPlayOfflineCacheService offlineCacheService,
         IPlayEventLogStore eventLogStore,
         IPlayOfflineQueueService offlineQueueService,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string? snapshotToken = null
     )
     {
         if (!TryValidateCursor(request.Cursor, out var cursorError))
@@ -453,21 +454,38 @@ public static class PlayRouteHandlers
         if (!SessionLineage.IsStoredLineageAligned(requestSession, checkpoint, existingLedger))
         {
             var (staleProjection, staleCheckpoint) = BuildStoredStaleState(requestSession, request.Cursor, checkpoint, existingLedger);
-            return Results.Json(
+            return SyncJson(
                 new PlaySyncResponse(
                     false,
                     true,
                     staleProjection,
                     staleCheckpoint,
                     0
-                )
+                ), await eventLogStore.GetQueueSnapshotAsync(requestSession.SessionId, cancellationToken)
             );
         }
 
         OfflineQueueSyncResult syncResult;
+        PlayQueueSnapshot? queueSnapshot;
+        bool snapshotMatched;
         try
         {
-            syncResult = await offlineQueueService.SyncReplayAsync(request, cancellationToken);
+            if (offlineQueueService is IPlayQueueSnapshotService snapshotQueue)
+            {
+                var sync = await snapshotQueue.SyncSnapshotAsync(request, snapshotToken, cancellationToken);
+                syncResult = sync.Result;
+                queueSnapshot = sync.Snapshot;
+                snapshotMatched = sync.SnapshotMatched;
+            }
+            else
+            {
+                // Older implementations cannot confirm an opaque snapshot reference.
+                return SyncJson(new PlaySyncResponse(false, true,
+                    BuildProjection(requestSession, existingLedger?.LastKnownSequence ?? 0,
+                        existingLedger?.PendingEvents ?? Array.Empty<string>()),
+                    CreateAlignedCheckpoint(requestSession, existingLedger?.LastKnownSequence ?? 0, checkpoint), 0),
+                    await eventLogStore.GetQueueSnapshotAsync(requestSession.SessionId, cancellationToken));
+            }
         }
         catch (InvalidOperationException)
         {
@@ -481,34 +499,42 @@ public static class PlayRouteHandlers
                     storedCheckpoint,
                     storedLedger
                 );
-                return Results.Json(
+                return SyncJson(
                     new PlaySyncResponse(
                         false,
                         true,
                         staleProjection,
                         staleCheckpoint,
                         0
-                    )
+                    ), await eventLogStore.GetQueueSnapshotAsync(requestSession.SessionId, cancellationToken)
                 );
             }
 
             throw;
         }
 
-        return Results.Json(
+        return SyncJson(
             new PlaySyncResponse(
-                true,
-                false,
+                snapshotMatched,
+                !snapshotMatched,
                 BuildProjection(
                     requestSession,
-                    syncResult.AppliedThroughSequence,
+                    syncResult.Ledger.LastKnownSequence,
                     syncResult.Ledger.PendingEvents
                 ),
                 syncResult.Checkpoint,
                 syncResult.AcceptedEventCount
-            )
+            ), queueSnapshot
         );
     }
+
+    // Add mobile-owned metadata without changing the shared package DTO.
+    private static IResult SyncJson(PlaySyncResponse response, PlayQueueSnapshot? queueSnapshot)
+        => Results.Json(new
+        {
+            response.Accepted, response.Stale, response.Projection, response.Checkpoint,
+            response.AcceptedEventCount, QueueSnapshot = queueSnapshot
+        });
 
     public static PlaySessionProjection BuildProjection(
         EngineSessionEnvelope session,

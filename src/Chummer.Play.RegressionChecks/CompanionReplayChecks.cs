@@ -15,6 +15,7 @@ internal static class CompanionReplayChecks
         await CheckAsync(nameof(LegacyAndIdentityConflictsAsync), LegacyAndIdentityConflictsAsync);
         await CheckAsync(nameof(FailedAtomicCommitRetainsLegacyLedgerAsync), FailedAtomicCommitRetainsLegacyLedgerAsync);
         await CheckAsync(nameof(CheckpointFailureAfterCommitIsRetryableAsync), CheckpointFailureAfterCommitIsRetryableAsync);
+        await CompanionAcknowledgementChecks.RunAsync();
     }
 
     private static async Task LostReplySurvivesRestartAndAcknowledgementAsync(string root)
@@ -29,7 +30,8 @@ internal static class CompanionReplayChecks
         var retry = await restarted.Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, request, "owner-a");
         AssertAck(retry, request);
         Assert(retry.PendingQueueCount == 2, "lost reply retry must not append again after restart");
-        await restarted.Service.AcknowledgePendingQueueAsync(Session, PlaySurfaceRole.Player, "owner-a");
+        await restarted.Service.AcknowledgePendingQueueAsync(Session, PlaySurfaceRole.Player, "owner-a",
+            request: new(retry.QueueSnapshot));
         var afterAcknowledgement = await Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, request, "owner-a");
         AssertAck(afterAcknowledgement, request);
         Assert(afterAcknowledgement.PendingQueueCount == 0, "deduplication must survive pending-event trimming");
