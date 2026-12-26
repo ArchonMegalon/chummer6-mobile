@@ -45,7 +45,6 @@ Executed in the scoped worker:
 ```sh
 node --test --experimental-test-isolation=none tests/mobile_turn_companion_replay.test.cjs
 node --check src/Chummer.Play.Web/wwwroot/mobile-turn-companion.js
-node --check chummer6-mobile.js
 python3 -m pytest -q tests/test_mobile_private_data_lifecycle_contract.py tests/test_pwa_install_identity_contract.py
 git diff --check
 ```

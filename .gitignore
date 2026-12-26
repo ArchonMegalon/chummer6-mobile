@@ -55,3 +55,7 @@ git/
 !/.codex-studio/published/QUEUE.generated.yaml
 !/.codex-studio/published/WORKPACKAGES.generated.yaml
 /NEXT_SESSION_HANDOFF.md
+
+# Local automation scratch files at repository root
+/chummer_log.txt
+/chummer6-mobile.js
