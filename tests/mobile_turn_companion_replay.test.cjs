@@ -6,12 +6,12 @@ const { webcrypto } = require("node:crypto");
 const vm = require("node:vm");
 
 const source = readFileSync(resolve(__dirname, "../src/Chummer.Play.Web/wwwroot/mobile-turn-companion.js"), "utf8");
-function harness(fetch, observe = async () => {}, { elements = {}, renderSync = false, network = { onLine: true }, onRender = () => {} } = {}) {
+function harness(fetch, observe = async () => {}, { elements = {}, renderSync = false, renderContinuity = false, network = { onLine: true }, onRender = () => {} } = {}) {
   const window = {
     crypto: webcrypto, addEventListener() {}, setTimeout() {},
     localStorage: { length: 0 },
   };
-  const context = vm.createContext({ window, navigator: network, fetch, observe, renderSync, onRender,
+  const context = vm.createContext({ window, navigator: network, fetch, observe, renderSync, renderContinuity, onRender,
     document: { readyState: "loading", addEventListener() {},
       getElementById: id => elements[id] || null, querySelectorAll: () => [] } });
   // Run the real entry point and queue functions. Sync-control tests also keep
@@ -20,17 +20,20 @@ function harness(fetch, observe = async () => {}, { elements = {}, renderSync = 
   vm.runInContext(source.replace(/\}\(\)\);\s*$/, `
     render = function (client) {
       if (renderSync) renderSyncSurface(client);
+      if (renderContinuity) renderClaimedDeviceSurface(client);
       onRender(client);
     };
     if (observe) refreshClaimedDeviceStatus = observe;
     window.replayTests = { queueLocalEvent, replayLocalQueue, clearPrivateDeviceData,
       acknowledgeServerQueue, applyServerQueueStatus, refreshNetworkSurfaces,
-      renderSyncSurface, attachHandlers };
+      renderSyncSurface, attachHandlers, claimContinuityOnThisDevice,
+      adjustMetric, queueQuickActionLocally, selectAction, toggleModifier, selectAnchor, resolveAction };
   })();`), context);
   return window.replayTests;
 }
 function client() {
   return { sessionId: "synthetic-session", roleName: "player", deviceId: "synthetic-device",
+    observerId: "synthetic-observer",
     localReplayQueue: [], pendingReplayBatch: null, networkBusy: false,
     queueSnapshot: null, pendingQueueAcknowledgement: null,
     projection: { history: { entries: [] }, trust: {}, sync: {} } };
@@ -470,4 +473,297 @@ test("unconfirmed server reply retains the request; private clear ignores late r
   assert.equal(state.queueSnapshot.token, "snapshot-b");
   assert.equal(state.projection.pendingQueueCount, 1);
   assert.equal(state.pendingQueueAcknowledgement, null);
+});
+
+function continuityState(state, token = null, lineage = {}) {
+  const session = { sessionId: state.sessionId, sceneId: "synthetic-scene", sceneRevision: "revision-1",
+    runtimeFingerprint: "synthetic-runtime", ...lineage };
+  return { sessionId: state.sessionId, projection: { cursor: { session, appliedThroughSequence: 1 } },
+    checkpoint: { ...session, projectionFingerprint: session.runtimeFingerprint, appliedThroughSequence: 1 },
+    continuity: token ? { observerId: state.observerId, deviceId: state.deviceId, role: state.roleName,
+      observedThroughSequence: 1, continuityToken: token } : null };
+}
+
+for (const reason of ["session not bootstrapped", "session lineage changed"]) {
+  for (const priorClaim of [false, true]) {
+    test(`HTTP 200 claim rejection (${reason}, prior claim ${priorClaim}) never installs diagnostic continuity`, async () => {
+      const state = client();
+      const prior = continuityState(state, priorClaim ? "previous-valid-token" : null);
+      state.continuityPayload = prior;
+      const observed = continuityState(state, null, reason === "session lineage changed" ? { sceneRevision: "revision-2" } : {});
+      const observation = deferred();
+      const requests = [];
+      const elements = { "turn-continuity-status": {}, "turn-continuity-token": {} };
+      const api = harness(async (url, request) => {
+        requests.push({ url, request });
+        if (request) {
+          assert.equal(url, "/api/play/continuity/claim");
+          assert.equal(request.method, "POST");
+          assert.deepEqual(JSON.parse(request.body), { cursor: prior.projection.cursor, role: state.roleName,
+            deviceId: state.deviceId, observerId: state.observerId });
+          return response({ ...continuityState(state, "diagnostic-token", observed.projection.cursor.session),
+            accepted: false, stale: reason === "session lineage changed", reason });
+        }
+        assert.equal(url, "/api/play/observe/synthetic-session");
+        return observation.promise;
+      }, null, { elements, renderContinuity: true });
+      api.queueLocalEvent(state, "quick-action:player-mark-ready");
+      const event = state.localReplayQueue[0];
+      const claim = api.claimContinuityOnThisDevice(state);
+      await new Promise(setImmediate);
+      assert.equal(state.continuityPayload, prior);
+      assert.match(state.statusMessage, /Device claim rejected/);
+      assert.ok(state.statusMessage.includes(reason));
+      assert.equal(elements["turn-continuity-token"].textContent, priorClaim ? "previous-valid-token" : "Pending");
+      assert.equal(elements["turn-continuity-status"].textContent, priorClaim ? "Claimed on this device" : "Not claimed on this device");
+      observation.resolve({ ...response(observed), ok: !priorClaim });
+      await claim;
+      if (priorClaim) {
+        assert.equal(state.continuityPayload, prior);
+        assert.match(state.statusMessage, /refresh failed.*previous claim was retained/);
+      } else {
+        assert.equal(state.continuityPayload.projection.cursor.session.sceneRevision, observed.projection.cursor.session.sceneRevision);
+        assert.equal(state.continuityPayload.continuity, null);
+      }
+      assert.doesNotMatch(state.statusMessage, /diagnostic-token/);
+      assert.match(state.statusMessage, /Device claim rejected/);
+      assert.equal(state.networkBusy, false);
+      assert.deepEqual(state.localReplayQueue, [event]);
+      assert.equal(state.pendingReplayBatch, null);
+      assert.equal(requests.length, 2);
+    });
+  }
+}
+
+test("explicitly accepted current-device/current-lineage claim installs once without replay", async () => {
+  const state = client();
+  state.continuityPayload = continuityState(state);
+  const pending = deferred();
+  let calls = 0;
+  const elements = { "turn-continuity-status": {}, "turn-continuity-token": {} };
+  const api = harness(async (url, request) => {
+    calls++;
+    assert.equal(url, "/api/play/continuity/claim");
+    assert.equal(request.method, "POST");
+    return pending.promise;
+  }, null, { elements, renderContinuity: true });
+  api.queueLocalEvent(state, "quick-action:player-mark-ready");
+  const event = state.localReplayQueue[0];
+  const claim = api.claimContinuityOnThisDevice(state);
+  await api.claimContinuityOnThisDevice(state);
+  pending.resolve(response({ ...continuityState(state, "accepted-token"), accepted: true, stale: false, reason: "accepted" }));
+  await claim;
+  assert.equal(calls, 1);
+  assert.equal(elements["turn-continuity-status"].textContent, "Claimed on this device");
+  assert.equal(elements["turn-continuity-token"].textContent, "accepted-token");
+  assert.deepEqual(state.localReplayQueue, [event]);
+  assert.equal(state.pendingReplayBatch, null);
+  assert.equal(state.networkBusy, false);
+});
+
+for (const mismatch of ["missing acceptance", "string acceptance", "stale", "session", "device", "observer", "lineage"]) {
+  test(`claim with ${mismatch} cannot authorize diagnostic continuity`, async () => {
+    const state = client();
+    const prior = continuityState(state, "previous-valid-token");
+    state.continuityPayload = prior;
+    const payload = { ...continuityState(state, "unverified-token"), accepted: true, stale: false };
+    if (mismatch === "missing acceptance") delete payload.accepted;
+    if (mismatch === "string acceptance") payload.accepted = "true";
+    if (mismatch === "stale") payload.stale = true;
+    if (mismatch === "session") payload.projection.cursor.session.sessionId = "other-session";
+    if (mismatch === "device") payload.continuity.deviceId = "other-device";
+    if (mismatch === "observer") payload.continuity.observerId = "other-observer";
+    if (mismatch === "lineage") payload.projection.cursor.session.runtimeFingerprint = "other-runtime";
+    const requests = [];
+    const api = harness(async (url, request) => {
+      requests.push({ url, request });
+      if (request) {
+        assert.equal(url, "/api/play/continuity/claim");
+        return response(payload);
+      }
+      assert.equal(url, "/api/play/observe/synthetic-session");
+      return response(prior);
+    }, null);
+    await api.claimContinuityOnThisDevice(state);
+    assert.equal(state.continuityPayload.continuity.continuityToken, "previous-valid-token");
+    assert.match(state.statusMessage, /Device claim rejected/);
+    assert.equal(requests.length, 2);
+  });
+}
+
+for (const change of ["session", "device", "lineage", "in-place lineage", "private clear"]) {
+  for (const accepted of [true, false]) {
+    test(`late ${accepted ? "accepted" : "rejected"} claim after ${change} change cannot replace current state`, async () => {
+      const state = client();
+      state.continuityPayload = continuityState(state);
+      const pending = deferred();
+      const oldReply = { ...continuityState(state, "old-reply-token"), accepted, stale: !accepted };
+      let calls = 0;
+      const api = harness(async () => { calls++; return pending.promise; }, null);
+      const claim = api.claimContinuityOnThisDevice(state);
+      if (change === "session") state.sessionId = "new-session";
+      if (change === "device") state.deviceId = "new-device";
+      if (change === "private clear") api.clearPrivateDeviceData(state, false);
+      const current = change === "in-place lineage" ? state.continuityPayload
+        : continuityState(state, "current-token", change === "lineage" ? { sceneRevision: "revision-2" } : {});
+      if (change === "in-place lineage") current.projection.cursor.session.sceneRevision = "revision-2";
+      state.continuityPayload = current;
+      state.statusMessage = "Current session status";
+      pending.resolve(response(oldReply));
+      await claim;
+      assert.equal(calls, 1);
+      assert.equal(state.continuityPayload, current);
+      assert.equal(state.statusMessage, "Current session status");
+      assert.equal(state.networkBusy, false);
+    });
+  }
+}
+
+test("rejection observation arriving after a session change cannot replace current continuity", async () => {
+  const state = client();
+  state.continuityPayload = continuityState(state);
+  const oldObservation = continuityState(state, "old-observed-token");
+  const pending = deferred();
+  const api = harness(async (url, request) => request
+    ? response({ ...continuityState(state, "diagnostic-token"), accepted: false, reason: "session not bootstrapped" })
+    : pending.promise, null);
+  const claim = api.claimContinuityOnThisDevice(state);
+  await new Promise(setImmediate);
+  state.sessionId = "new-session";
+  state.continuityPayload = continuityState(state, "new-observed-token");
+  const current = state.continuityPayload;
+  state.statusMessage = "New session status";
+  pending.resolve(response(oldObservation));
+  await claim;
+  assert.equal(state.continuityPayload, current);
+  assert.equal(state.statusMessage, "New session status");
+});
+
+function metricState() {
+  const state = client();
+  Object.assign(state.projection, { canMutate: true, localRevision: 7, pendingQueueCount: 0,
+    now: { statCards: [{ metricId: "physical", value: 0 }], inventoryCards: [{ itemId: "stim-patch", label: "Stim patch", quantity: 0 }] } });
+  return state;
+}
+
+test("minus at zero does not change counters, history, queue, revision or ledger expectations", () => {
+  const state = metricState();
+  const api = harness(() => assert.fail("Local adjustments must not use the network"));
+  api.applyServerQueueStatus(state, queueStatus("server-ledger-100", 100, 2));
+  const before = JSON.stringify(state);
+  for (let i = 0; i < 3; i++) {
+    api.adjustMetric(state, "physical", -1);
+    api.adjustMetric(state, "inventory:stim-patch", -1);
+  }
+  assert.equal(JSON.stringify(state), before);
+});
+
+test("clamped metric and inventory adjustments record only the effective delta with real event IDs", () => {
+  const state = metricState();
+  state.projection.now.statCards[0].value = 2;
+  state.projection.now.inventoryCards[0].quantity = 1;
+  const api = harness(() => assert.fail("Local adjustments must not use the network"));
+  api.adjustMetric(state, "physical", -5);
+  api.adjustMetric(state, "inventory:stim-patch", -5);
+  assert.equal(state.projection.now.statCards[0].value, 0);
+  assert.equal(state.projection.now.inventoryCards[0].quantity, 0);
+  assert.deepEqual(state.localReplayQueue.map(item => item.text), ["turn:metric:physical:-2", "turn:inventory:stim-patch:-1"]);
+  assert.equal(state.projection.localRevision, 9);
+  const [inventory, metric] = state.projection.history.entries;
+  assert.match(metric.detail, /changed by -2/);
+  assert.match(inventory.detail, /changed by -1/);
+  assert.equal(metric.eventId, state.localReplayQueue[0].eventId);
+  assert.equal(inventory.eventId, state.localReplayQueue[1].eventId);
+  assert.notEqual(metric.eventId, inventory.eventId);
+  assert.equal(metric.queued, true);
+  assert.equal(inventory.queued, true);
+});
+
+test("partial replay clears only the acknowledged history ID among identical actions", async () => {
+  const state = metricState();
+  const api = harness(async (_, request) => {
+    const batch = JSON.parse(request.body);
+    return response({ ...queueStatus("ledger-two-events", 2, 2), ...ack(batch, [batch.identifiedEvents[0].eventId]) });
+  });
+  api.adjustMetric(state, "physical", 1);
+  api.adjustMetric(state, "physical", 1);
+  const [second, first] = state.projection.history.entries;
+  assert.equal(state.localReplayQueue[0].text, state.localReplayQueue[1].text);
+  assert.notEqual(first.eventId, second.eventId);
+  await api.replayLocalQueue(state);
+  assert.equal(first.queued, false);
+  assert.equal(second.queued, true);
+  assert.equal(state.projection.history.entries.length, 2);
+  assert.equal(state.localReplayQueue.length, 1);
+  assert.equal(state.localReplayQueue[0].eventId, second.eventId);
+  assert.equal(state.projection.localRevision, 9);
+  assert.equal(state.projection.pendingQueueCount, 2);
+  assert.equal(state.queueSnapshot.lastKnownSequence, 2);
+});
+
+test("lost replay reply retains provisional history and ledger expectations until the identical retry confirms", async () => {
+  const state = metricState();
+  const bodies = [];
+  const api = harness(async (_, request) => {
+    bodies.push(request.body);
+    if (bodies.length === 1) throw new Error("synthetic reply lost after commit");
+    return response({ ...queueStatus("ledger-one-event", 101, 1), ...ack(JSON.parse(request.body)) });
+  });
+  api.applyServerQueueStatus(state, queueStatus("ledger-before", 100, 0));
+  api.queueQuickActionLocally(state, "player-mark-ready");
+  const first = state.projection.history.entries[0];
+  const evidence = JSON.stringify(first);
+  await api.replayLocalQueue(state);
+  assert.equal(JSON.stringify(first), evidence);
+  assert.equal(first.queued, true);
+  assert.equal(state.queueSnapshot.lastKnownSequence, 100);
+  assert.equal(state.projection.pendingQueueCount, 0);
+  api.queueQuickActionLocally(state, "player-mark-ready");
+  const second = state.projection.history.entries[0];
+  await api.replayLocalQueue(state);
+  assert.equal(bodies[0], bodies[1]);
+  assert.equal(first.queued, false);
+  assert.equal(second.queued, true);
+  assert.equal(state.localReplayQueue[0].eventId, second.eventId);
+  assert.equal(state.queueSnapshot.lastKnownSequence, 101);
+  assert.equal(state.projection.localRevision, 9);
+});
+
+test("unrelated action and anchor selections cannot relabel a settled history receipt", async () => {
+  const state = metricState();
+  const api = harness(async (_, request) => response(ack(JSON.parse(request.body))));
+  api.adjustMetric(state, "physical", 1);
+  const history = state.projection.history.entries[0];
+  await api.replayLocalQueue(state);
+  const evidence = JSON.stringify(history);
+  state.projection.act = { actions: [{ actionId: "shoot", label: "Shoot" }] };
+  state.projection.runsite = { anchors: [{ anchorId: "room" }] };
+  api.selectAction(state, "shoot");
+  api.selectAnchor(state, "room");
+  assert.equal(JSON.stringify(history), evidence);
+  assert.equal(state.localReplayQueue.length, 2);
+  assert.ok(state.localReplayQueue.every(event => event.eventId !== history.eventId));
+});
+
+test("modifier and manual resolution history use their own replay identities", async () => {
+  const state = metricState();
+  state.projection.adjust = { options: [{ modifierId: "cover", label: "Cover", diceModifier: 1, source: "synthetic" }] };
+  state.projection.act = { actions: [{ actionId: "review", label: "Review", ammoCost: 0 }] };
+  state.projection.resolve = { dicePool: 2 };
+  state.manualHits = 1;
+  const api = harness(async (_, request) => response(ack(JSON.parse(request.body))));
+  api.toggleModifier(state, "cover", true);
+  api.resolveAction(state, true);
+  const [resolution, modifier] = state.projection.history.entries;
+  assert.equal(modifier.eventId, state.localReplayQueue[0].eventId);
+  assert.equal(resolution.eventId, state.localReplayQueue[1].eventId);
+  assert.equal(resolution.manual, true);
+  assert.equal(resolution.hits, 1);
+  assert.equal(modifier.queued, true);
+  assert.equal(resolution.queued, true);
+  await api.replayLocalQueue(state);
+  assert.equal(modifier.queued, false);
+  assert.equal(resolution.queued, false);
+  assert.equal(resolution.manual, true);
+  assert.equal(resolution.hits, 1);
 });

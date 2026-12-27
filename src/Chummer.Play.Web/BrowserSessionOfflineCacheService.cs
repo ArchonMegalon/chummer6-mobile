@@ -10,8 +10,8 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
     private const int RuntimeBundleQuota = 8;
     private readonly IBrowserKeyValueStore _browserStore;
     private static readonly SemaphoreSlim RuntimeBundleQuotaLock = new(1, 1);
-    private static readonly ConcurrentDictionary<string, SessionLockEntry> RuntimeBundleSessionLocks = new(StringComparer.Ordinal);
-    private static readonly object RuntimeBundleSessionLocksGate = new();
+    private static readonly ConcurrentDictionary<string, SessionLockEntry> SessionLocks = new(StringComparer.Ordinal);
+    private static readonly object SessionLocksGate = new();
 
     public BrowserSessionOfflineCacheService(IBrowserKeyValueStore browserStore)
     {
@@ -58,7 +58,7 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
     {
         ArgumentNullException.ThrowIfNull(entry);
         ValidateRuntimeBundleEntry(entry);
-        return await ExecuteRuntimeBundleSessionLockedAsync(
+        return await ExecuteSessionLockedAsync(
             entry.SessionId,
             () => ExecuteRuntimeBundleQuotaLockedAsync(async () =>
             {
@@ -108,7 +108,7 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        return await ExecuteRuntimeBundleSessionLockedAsync(
+        return await ExecuteSessionLockedAsync(
             sessionId,
             async () =>
             {
@@ -144,17 +144,33 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
         );
     }
 
-    public Task SetCheckpointAsync(SyncCheckpoint checkpoint, CancellationToken cancellationToken = default)
+    public async Task SetCheckpointAsync(SyncCheckpoint checkpoint, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         ValidateCheckpoint(checkpoint);
-        return _browserStore.SetAsync(PlayBrowserStateKeys.Checkpoint(checkpoint.SessionId), checkpoint, cancellationToken);
+        await ExecuteSessionLockedAsync(checkpoint.SessionId, async () =>
+        {
+            var previous = await GetValidatedCheckpointAsync(checkpoint.SessionId, cancellationToken);
+            // Delayed same-lineage writes cannot undo a newer checkpoint. A new
+            // lineage (or an explicitly removed checkpoint) starts a fresh sequence.
+            if (previous is not null
+                && SessionLineage.IsCheckpointAligned(previous, new(
+                    checkpoint.SessionId, checkpoint.SceneId, checkpoint.SceneRevision, checkpoint.ProjectionFingerprint))
+                && previous.AppliedThroughSequence > checkpoint.AppliedThroughSequence)
+            {
+                return previous;
+            }
+
+            await _browserStore.SetAsync(PlayBrowserStateKeys.Checkpoint(checkpoint.SessionId), checkpoint, cancellationToken);
+            return checkpoint;
+        }, cancellationToken);
     }
 
     public Task<SyncCheckpoint?> GetCheckpointAsync(string sessionId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        return GetValidatedCheckpointAsync(sessionId, cancellationToken);
+        return ExecuteSessionLockedAsync(sessionId,
+            () => GetValidatedCheckpointAsync(sessionId, cancellationToken), cancellationToken);
     }
 
     public async Task<PlayCachePressureSnapshot> GetCachePressureAsync(CancellationToken cancellationToken = default)
@@ -295,16 +311,16 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
         }
     }
 
-    private async Task<T> ExecuteRuntimeBundleSessionLockedAsync<T>(
+    private async Task<T> ExecuteSessionLockedAsync<T>(
         string sessionId,
         Func<Task<T>> action,
         CancellationToken cancellationToken
     )
     {
         SessionLockEntry lockEntry;
-        lock (RuntimeBundleSessionLocksGate)
+        lock (SessionLocksGate)
         {
-            lockEntry = RuntimeBundleSessionLocks.GetOrAdd(sessionId, _ => new SessionLockEntry());
+            lockEntry = SessionLocks.GetOrAdd(sessionId, _ => new SessionLockEntry());
             lockEntry.RefCount++;
         }
 
@@ -323,14 +339,14 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
             }
 
             var shouldDispose = false;
-            lock (RuntimeBundleSessionLocksGate)
+            lock (SessionLocksGate)
             {
                 lockEntry.RefCount--;
                 if (lockEntry.RefCount == 0
-                    && RuntimeBundleSessionLocks.TryGetValue(sessionId, out var currentEntry)
+                    && SessionLocks.TryGetValue(sessionId, out var currentEntry)
                     && ReferenceEquals(currentEntry, lockEntry))
                 {
-                    RuntimeBundleSessionLocks.TryRemove(sessionId, out _);
+                    SessionLocks.TryRemove(sessionId, out _);
                     shouldDispose = true;
                 }
             }

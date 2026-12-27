@@ -28,6 +28,7 @@ internal static class CompanionAcknowledgementChecks
         await CheckAsync(nameof(UnversionedLegacyAppendAsync), UnversionedLegacyAppendAsync);
         await CheckAsync(nameof(FutureSnapshotAsync), FutureSnapshotAsync);
         await CheckAsync(nameof(CompanionUsesLedgerVersionAsync), CompanionUsesLedgerVersionAsync);
+        await CheckAsync(nameof(CheckpointMonotonicityAndResetAsync), CheckpointMonotonicityAndResetAsync);
         await CheckAsync(nameof(ConcurrentLedgerMutationAsync), ConcurrentLedgerMutationAsync);
         await CheckAsync(nameof(FailedAcknowledgementAsync), FailedAcknowledgementAsync);
         await CheckAsync(nameof(EndpointRetriesOriginalSnapshotAsync), EndpointRetriesOriginalSnapshotAsync);
@@ -157,13 +158,22 @@ internal static class CompanionAcknowledgementChecks
 
     private static async Task CompanionUsesLedgerVersionAsync(string root)
     {
-        var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope,
-            new PlayReplayBatch("checkpoint-batch", [new("checkpoint-event", Text)]));
+        var batch = new PlayReplayBatch("checkpoint-batch", [new("checkpoint-event", Text)]);
+        var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
         var ledger = queued.Ledger;
         var cache = new BrowserSessionOfflineCacheService(new FileSystemBrowserKeyValueStore(root));
         await cache.SetCheckpointAsync(new SyncCheckpoint(Session, ledger.SceneId, ledger.SceneRevision,
             ledger.RuntimeFingerprint, 100, DateTimeOffset.UtcNow));
+        var retry = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
+        Assert(retry.Checkpoint.AppliedThroughSequence == 100 && retry.AppliedThroughSequence == 1
+            && retry.Ledger.LastKnownSequence == 1 && retry.Ledger.PendingEvents.SequenceEqual([Text]),
+            "duplicate retry before acknowledgement must retain checkpoint 100 and ledger version 1 without duplicating work");
+        var restartedCache = new BrowserSessionOfflineCacheService(new FileSystemBrowserKeyValueStore(root));
+        Assert((await restartedCache.GetCheckpointAsync(Session))!.AppliedThroughSequence == 100
+            && (await AssertPendingAsync(root, Text)).LastKnownSequence == 1,
+            "checkpoint 100 and ledger version 1 must survive a fresh service/store instance");
         var status = await Create(root).Service.GetQueueStatusAsync(Session, PlaySurfaceRole.Player);
+        Assert(status.QueueSnapshot!.LastKnownSequence == 1, "queue acknowledgement must still review ledger version 1");
         var result = await Create(root).Service.AcknowledgePendingQueueAsync(Session, PlaySurfaceRole.Player,
             request: new(status.QueueSnapshot));
         Assert(result.Accepted && !result.Stale && result.AcceptedEventCount == 1,
@@ -171,6 +181,44 @@ internal static class CompanionAcknowledgementChecks
         Assert((await cache.GetCheckpointAsync(Session))!.AppliedThroughSequence == 100,
             "valid acknowledgement must preserve the checkpoint high-water mark");
         await AssertPendingAsync(root);
+        var next = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope,
+            new PlayReplayBatch("checkpoint-next-batch", [new("checkpoint-next-event", Text)]));
+        Assert(next.AppliedThroughSequence == 101 && next.Checkpoint.AppliedThroughSequence == 101
+            && (await AssertPendingAsync(root, Text)).LastKnownSequence == 101,
+            "the next distinct event must advance from checkpoint 100 to 101");
+    }
+
+    private static async Task CheckpointMonotonicityAndResetAsync(string root)
+    {
+        var store = new FileSystemBrowserKeyValueStore(root);
+        var cache = new BrowserSessionOfflineCacheService(store);
+        var high = new SyncCheckpoint(Session, "scene", "revision", "runtime", 100, DateTimeOffset.UtcNow);
+        await cache.SetCheckpointAsync(high);
+        await new BrowserSessionOfflineCacheService(new FileSystemBrowserKeyValueStore(root))
+            .SetCheckpointAsync(high with { AppliedThroughSequence = 1 });
+        Assert(await cache.GetCheckpointAsync(Session) == high,
+            "a delayed same-lineage write must preserve the checkpoint and its provenance");
+        foreach (var reset in new[]
+        {
+            high with { SceneId = "other-scene", AppliedThroughSequence = 0 },
+            high with { SceneRevision = "other-revision", AppliedThroughSequence = 0 },
+            high with { ProjectionFingerprint = "other-runtime", AppliedThroughSequence = 0 }
+        })
+        {
+            await cache.SetCheckpointAsync(high);
+            await cache.SetCheckpointAsync(reset);
+            Assert(await cache.GetCheckpointAsync(Session) == reset, "changed lineage must allow a fresh checkpoint");
+        }
+        await cache.SetCheckpointAsync(high);
+        var otherSession = high with { SessionId = "another-session", AppliedThroughSequence = 0 };
+        await cache.SetCheckpointAsync(otherSession);
+        Assert(await cache.GetCheckpointAsync(Session) == high
+            && await cache.GetCheckpointAsync(otherSession.SessionId) == otherSession,
+            "checkpoint high-water must remain session-scoped");
+        await store.RemoveAsync(PlayBrowserStateKeys.Checkpoint(Session));
+        var cleared = high with { AppliedThroughSequence = 0 };
+        await cache.SetCheckpointAsync(cleared);
+        Assert(await cache.GetCheckpointAsync(Session) == cleared, "explicit removal must retain its reset boundary");
     }
 
     private static async Task FailedAcknowledgementAsync(string root)

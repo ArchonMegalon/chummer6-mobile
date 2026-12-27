@@ -610,6 +610,8 @@
       client.pendingReplayBatch = null;
       client.queueSnapshot = null;
       client.pendingQueueAcknowledgement = null;
+      if (client.pendingContinuityClaim) client.networkBusy = false;
+      client.pendingContinuityClaim = null;
       client.continuityPayload = null;
       client.visibleHandoffUrl = "";
       client.ownerRouteShareStatus = "";
@@ -858,30 +860,34 @@
           return;
       }
 
-      item.quantity = Math.max(0, item.quantity + delta);
-      appendHistory(
+      var inventoryDelta = Math.max(0, item.quantity + delta) - item.quantity;
+      if (!inventoryDelta) return;
+      item.quantity += inventoryDelta;
+      var inventoryHistory = appendHistory(
         projection,
         "Inventory adjusted",
-        item.label + " changed by " + formatSigned(delta) + " and is now " + item.quantity + ".",
+        item.label + " changed by " + formatSigned(inventoryDelta) + " and is now " + item.quantity + ".",
         false,
         null
       );
-      queueLocalEvent(client, "turn:inventory:" + itemId + ":" + signedToken(delta));
+      queueLocalEvent(client, "turn:inventory:" + itemId + ":" + signedToken(inventoryDelta), inventoryHistory);
     } else {
       var card = findStatCard(projection, metricId);
       if (!card) {
         return;
       }
 
-      card.value = Math.max(0, card.value + delta);
-      appendHistory(
+      var effectiveDelta = Math.max(0, card.value + delta) - card.value;
+      if (!effectiveDelta) return;
+      card.value += effectiveDelta;
+      var metricHistory = appendHistory(
         projection,
         humanizeMetric(metricId) + " adjusted",
-        humanizeMetric(metricId) + " changed by " + formatSigned(delta) + ".",
+        humanizeMetric(metricId) + " changed by " + formatSigned(effectiveDelta) + ".",
         false,
         null
       );
-      queueLocalEvent(client, "turn:metric:" + metricId + ":" + signedToken(delta));
+      queueLocalEvent(client, "turn:metric:" + metricId + ":" + signedToken(effectiveDelta), metricHistory);
     }
 
     projection.localRevision += 1;
@@ -915,7 +921,7 @@
       if (options[index].modifierId === modifierId) {
         options[index].enabled = enabled;
         client.projection.localRevision += 1;
-        appendHistory(
+        var modifierHistory = appendHistory(
           client.projection,
           options[index].label + " " + (enabled ? "enabled" : "disabled"),
           options[index].label + " now contributes " + formatSigned(options[index].diceModifier) + " dice from " + options[index].source + ".",
@@ -923,7 +929,7 @@
           null
         );
         client.statusMessage = "Updated " + modifierId + " locally.";
-        queueLocalEvent(client, "turn:modifier:" + modifierId + ":" + (enabled ? "on" : "off"));
+        queueLocalEvent(client, "turn:modifier:" + modifierId + ":" + (enabled ? "on" : "off"), modifierHistory);
         render(client);
         return;
       }
@@ -969,9 +975,9 @@
     var detail = action.label + ": " + result.hits + " hit(s) on " + dicePool + " dice via " + result.mode + " entry. "
       + buildResolveDeltaSummary(before, projection, action)
       + (result.glitch ? " Glitch posture flagged." : "");
-    appendHistory(projection, action.label + " resolved", detail, useManualEntry, result.hits);
+    var resolutionHistory = appendHistory(projection, action.label + " resolved", detail, useManualEntry, result.hits);
     projection.resolve.lastOutcomeSummary = detail;
-    queueLocalEvent(client, "turn:resolve:" + action.actionId + ":" + result.mode + ":" + result.hits + ":" + (result.glitch ? "glitch1" : "glitch0"));
+    queueLocalEvent(client, "turn:resolve:" + action.actionId + ":" + result.mode + ":" + result.hits + ":" + (result.glitch ? "glitch1" : "glitch0"), resolutionHistory);
     client.statusMessage = useManualEntry ? "Manual receipt captured locally." : "Digital receipt captured locally.";
     render(client);
   }
@@ -1181,18 +1187,18 @@
   }
 
   function appendHistory(projection, title, detail, manual, hits) {
-    var queued = (projection.pendingQueueCount || 0) > 0;
     var entries = projection.history.entries || [];
-    entries.unshift({
+    var entry = {
       title: title,
       detail: detail,
       when: formatUtcTime(new Date()),
-      queued: queued,
+      queued: false,
       manual: manual === true,
       hits: hits
-    });
-
+    };
+    entries.unshift(entry);
     projection.history.entries = entries.slice(0, historyLimit);
+    return entry;
   }
 
   function renderSyncSurface(client) {
@@ -1299,14 +1305,14 @@
       return;
     }
 
-    appendHistory(
+    var quickActionHistory = appendHistory(
       client.projection,
       "Quick action queued",
       actionId + " is staged in this open tab and can be replayed when the owner route reconnects. It will be discarded if this page closes or reloads first.",
       false,
       null
     );
-    queueLocalEvent(client, "quick-action:" + actionId);
+    queueLocalEvent(client, "quick-action:" + actionId, quickActionHistory);
     client.projection.localRevision += 1;
     client.statusMessage = "Queued " + actionId + " locally for replay.";
     render(client);
@@ -1384,6 +1390,9 @@
       var acknowledgedIds = new Set(acknowledged);
       client.localReplayQueue = client.localReplayQueue.filter(function (item) {
         return !acknowledgedIds.has(item.eventId);
+      });
+      (client.projection.history.entries || []).forEach(function (entry) {
+        if (acknowledgedIds.has(entry.eventId)) entry.queued = false;
       });
       if (acknowledgedIds.size === submittedIds.size) {
         client.pendingReplayBatch = null;
@@ -1529,10 +1538,17 @@
   }
 
   async function refreshClaimedDeviceStatus(client) {
-    var response = await fetch(observeRoute(client.sessionId));
+    var context = captureContinuityContext(client);
+    var response = await fetch(observeRoute(context.sessionId));
     var payload = parseJson(await response.text());
+    if (!isContinuityContextCurrent(client, context)) return;
     if (!response.ok || !payload) {
       throw new Error("observe_failed");
+    }
+    var observedSession = payload.projection && payload.projection.cursor && payload.projection.cursor.session;
+    if ((payload.sessionId && payload.sessionId !== context.sessionId)
+        || (observedSession && observedSession.sessionId !== context.sessionId)) {
+      throw new Error("observe_session_changed");
     }
 
     client.continuityPayload = {
@@ -1873,18 +1889,22 @@
   }
 
   async function claimContinuityOnThisDevice(client) {
+    if (client.networkBusy) return;
     if (!navigator.onLine) {
       client.statusMessage = "Reconnect first, then claim this open-tab session.";
       render(client);
       return;
     }
 
-    if (!client.continuityPayload || !client.continuityPayload.projection || !client.continuityPayload.projection.cursor) {
+    var context = captureContinuityContext(client);
+    if (!context.session || context.session.sessionId !== context.sessionId
+        || !sameContinuityLineage(context.session, context.session)) {
       client.statusMessage = "Claimed-device continuity is not ready yet. Refresh trust first.";
       render(client);
       return;
     }
 
+    client.pendingContinuityClaim = context;
     client.networkBusy = true;
     client.statusMessage = "Claiming this open-tab session.";
     render(client);
@@ -1894,23 +1914,45 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          cursor: client.continuityPayload.projection.cursor,
-          role: client.roleName,
-          deviceId: client.deviceId,
-          observerId: client.observerId
+          cursor: context.payload.projection.cursor,
+          role: context.roleName,
+          deviceId: context.deviceId,
+          observerId: context.observerId
         })
       });
       var claimPayload = parseJson(await response.text());
+      if (client.pendingContinuityClaim !== context || !isContinuityContextCurrent(client, context)) return;
       if (!response.ok || !claimPayload) {
         throw new Error("claim_failed");
       }
 
+      var claimedSession = claimPayload.projection && claimPayload.projection.cursor && claimPayload.projection.cursor.session;
+      var continuity = claimPayload.continuity;
+      if (claimPayload.accepted !== true || claimPayload.stale === true
+          || !sameContinuityLineage(context.session, claimedSession)
+          || !continuity || continuity.deviceId !== context.deviceId
+          || continuity.observerId !== context.observerId || !continuity.continuityToken) {
+        // Rejected responses can contain diagnostic tokens. Only an observation
+        // may replace the previous claim after rejection; never install that token.
+        client.statusMessage = "Device claim rejected: " + (claimPayload.reason || "acceptance could not be verified") + ".";
+        render(client);
+        try {
+          await refreshClaimedDeviceStatus(client);
+        } catch (error) {
+          void error;
+          if (isContinuityContextCurrent(client, context)) {
+            client.statusMessage += " Device-status refresh failed; the previous claim was retained.";
+          }
+        }
+        return;
+      }
+
       client.continuityPayload = {
-        sessionId: client.sessionId,
-        projection: claimPayload.projection || client.continuityPayload.projection,
-        checkpoint: claimPayload.checkpoint || client.continuityPayload.checkpoint,
-        continuity: claimPayload.continuity || client.continuityPayload.continuity,
-        runtimeBundle: client.continuityPayload.runtimeBundle || null,
+        sessionId: context.sessionId,
+        projection: claimPayload.projection,
+        checkpoint: claimPayload.checkpoint || context.payload.checkpoint,
+        continuity: continuity,
+        runtimeBundle: context.payload.runtimeBundle || null,
         continuityOwnerRoute: claimedTurnRoute(client.sessionId, client.roleName, client.deviceId)
       };
       var claimStatus = claimPayload.reason && claimPayload.reason !== "accepted"
@@ -1922,11 +1964,37 @@
       client.statusMessage = (claimStatus + (continuityToken ? ". " + continuityToken : "")).trim();
     } catch (error) {
       void error;
-      client.statusMessage = "Claim refresh failed. Keep this page open and use the current owner route until it reconnects cleanly.";
+      if (isContinuityContextCurrent(client, context)) {
+        client.statusMessage = "Claim refresh failed. Keep this page open and use the current owner route until it reconnects cleanly.";
+      }
     } finally {
-      client.networkBusy = false;
-      render(client);
+      if (client.pendingContinuityClaim === context) {
+        client.pendingContinuityClaim = null;
+        client.networkBusy = false;
+        render(client);
+      }
     }
+  }
+
+  function captureContinuityContext(client) {
+    var payload = client.continuityPayload;
+    var session = payload && payload.projection && payload.projection.cursor && payload.projection.cursor.session;
+    return { sessionId: client.sessionId, deviceId: client.deviceId, roleName: client.roleName,
+      observerId: client.observerId, payload: payload, session: session ? deepClone(session) : null };
+  }
+
+  function sameContinuityLineage(left, right) {
+    return !!left && !!right && ["sessionId", "sceneId", "sceneRevision", "runtimeFingerprint"].every(function (key) {
+      return typeof left[key] === "string" && left[key].length > 0 && left[key] === right[key];
+    });
+  }
+
+  function isContinuityContextCurrent(client, context) {
+    var current = captureContinuityContext(client);
+    return current.sessionId === context.sessionId && current.deviceId === context.deviceId
+      && current.roleName === context.roleName && current.observerId === context.observerId
+      && current.payload === context.payload
+      && ((!current.session && !context.session) || sameContinuityLineage(current.session, context.session));
   }
 
   function renderTrustLabels(labels) {
@@ -2191,17 +2259,19 @@
     projection.localRevision = typeof projection.localRevision === "number" ? projection.localRevision : 1;
   }
 
-  function queueLocalEvent(client, replayEvent) {
+  function queueLocalEvent(client, replayEvent, historyEntry) {
     if (!replayEvent) {
       return;
     }
 
-    client.localReplayQueue.push(Object.freeze({ eventId: makeReplayIdentity(), text: replayEvent }));
-    persistClientState(client);
-    var entries = client.projection.history.entries || [];
-    if (entries.length > 0) {
-      entries[0].queued = true;
+    var event = Object.freeze({ eventId: makeReplayIdentity(), text: replayEvent });
+    client.localReplayQueue.push(event);
+    if (historyEntry) {
+      historyEntry.eventId = event.eventId;
+      historyEntry.queued = true;
     }
+    persistClientState(client);
+    return event;
   }
 
   function makeReplayIdentity() {
