@@ -93,9 +93,10 @@ public sealed class BrowserSessionOfflineQueueService
                 scope, batch, appliedThroughSequence, cancellationToken);
             var checkpoint = new SyncCheckpoint(
                 session.SessionId, session.SceneId, session.SceneRevision, session.RuntimeFingerprint,
-                ledger.LastKnownSequence, DateTimeOffset.UtcNow);
+                Math.Max(appliedThroughSequence, ledger.LastKnownSequence), DateTimeOffset.UtcNow);
             // A failure here leaves the committed receipt available to the identical retry.
             await _offlineCacheService.SetCheckpointAsync(checkpoint, cancellationToken);
+            // Acknowledgement still targets the ledger version, not checkpoint high-water.
             return new OfflineQueueEnqueueResult(ledger, checkpoint, ledger.LastKnownSequence);
         }
         finally
