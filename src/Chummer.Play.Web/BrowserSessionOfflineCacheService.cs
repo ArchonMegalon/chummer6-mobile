@@ -10,8 +10,9 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
     private const int RuntimeBundleQuota = 8;
     private readonly IBrowserKeyValueStore _browserStore;
     private static readonly SemaphoreSlim RuntimeBundleQuotaLock = new(1, 1);
-    private static readonly ConcurrentDictionary<string, SessionLockEntry> SessionLocks = new(StringComparer.Ordinal);
-    private static readonly object SessionLocksGate = new();
+    // Share the runtime-bundle session lock with checkpoint reads and writes.
+    private static readonly ConcurrentDictionary<string, SessionLockEntry> RuntimeBundleSessionLocks = new(StringComparer.Ordinal);
+    private static readonly object RuntimeBundleSessionLocksGate = new();
 
     public BrowserSessionOfflineCacheService(IBrowserKeyValueStore browserStore)
     {
@@ -318,9 +319,9 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
     )
     {
         SessionLockEntry lockEntry;
-        lock (SessionLocksGate)
+        lock (RuntimeBundleSessionLocksGate)
         {
-            lockEntry = SessionLocks.GetOrAdd(sessionId, _ => new SessionLockEntry());
+            lockEntry = RuntimeBundleSessionLocks.GetOrAdd(sessionId, _ => new SessionLockEntry());
             lockEntry.RefCount++;
         }
 
@@ -339,14 +340,14 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
             }
 
             var shouldDispose = false;
-            lock (SessionLocksGate)
+            lock (RuntimeBundleSessionLocksGate)
             {
                 lockEntry.RefCount--;
                 if (lockEntry.RefCount == 0
-                    && SessionLocks.TryGetValue(sessionId, out var currentEntry)
+                    && RuntimeBundleSessionLocks.TryGetValue(sessionId, out var currentEntry)
                     && ReferenceEquals(currentEntry, lockEntry))
                 {
-                    SessionLocks.TryRemove(sessionId, out _);
+                    RuntimeBundleSessionLocks.TryRemove(sessionId, out _);
                     shouldDispose = true;
                 }
             }
