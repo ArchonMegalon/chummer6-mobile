@@ -1,5 +1,6 @@
 using Chummer.Play.Core.Offline;
 using Chummer.Play.Core.PlayApi;
+using Chummer.Play.Core.Sync;
 using System.Collections.Concurrent;
 using Chummer.Play.Web.BrowserState;
 
@@ -43,6 +44,13 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         {
             var ledger = await GetValidatedExistingAsync(sessionId, cancellationToken);
             return ledger is null ? null : ToSnapshot(await EnsureSnapshotStateAsync(ledger, cancellationToken));
+        }, cancellationToken);
+
+    public Task<PlayQueueSnapshot?> ReadQueueSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync<PlayQueueSnapshot?>(sessionId, async () =>
+        {
+            var stored = await ReadReplayStateAsync(sessionId, cancellationToken);
+            return stored?.QueueSnapshotToken is null ? null : ToSnapshot(stored);
         }, cancellationToken);
 
     public Task<PlayQueueAcknowledgement> AcknowledgeQueueSnapshotAsync(
@@ -275,14 +283,24 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         return existing;
     }
 
-    public Task<OfflineLedgerEnvelope> AppendReplayBatchAsync(
+    public async Task<OfflineLedgerEnvelope> AppendReplayBatchAsync(
         string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
         string scope, PlayReplayBatch batch, long appliedThroughSequence, CancellationToken cancellationToken = default)
-        => WithLedgerLockAsync(sessionId,
+        => (await AppendReplayBatchWithOutcomeAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint,
+            scope, batch, appliedThroughSequence, cancellationToken)).Ledger;
+
+    public Task<PlayReplayAppendResult> AppendReplayBatchWithOutcomeAsync(
+        string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
+        string scope, PlayReplayBatch batch, long appliedThroughSequence, CancellationToken cancellationToken = default)
+    {
+        ValidateReplayBatch(batch);
+        batch = batch with { Events = batch.Events.ToArray() };
+        return WithLedgerLockAsync(sessionId,
             () => AppendReplayBatchLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint,
                 scope, batch, appliedThroughSequence, cancellationToken), cancellationToken);
+    }
 
-    private async Task<OfflineLedgerEnvelope> AppendReplayBatchLockedAsync(
+    private async Task<PlayReplayAppendResult> AppendReplayBatchLockedAsync(
         string sessionId, string sceneId, string sceneRevision, string runtimeFingerprint,
         string scope, PlayReplayBatch batch, long appliedThroughSequence,
         CancellationToken cancellationToken = default)
@@ -294,32 +312,44 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
             throw new ArgumentOutOfRangeException(nameof(appliedThroughSequence));
         }
 
-        batch = batch with { Events = batch.Events.ToArray() };
-        var current = await GetOrCreateLockedAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint, cancellationToken);
+        // Never initialize or reset a ledger from a replay request. The edit must
+        // carry an origin observed before submission, and rejected work stays intact.
+        var current = await GetValidatedExistingAsync(sessionId, cancellationToken)
+            ?? throw new InvalidOperationException("Replay requires an existing trusted session.");
         var stored = await ReadReplayStateAsync(sessionId, cancellationToken);
         var receipts = stored?.ReplayBatches ?? Array.Empty<ScopedReplayBatch>();
         var priorBatch = receipts.FirstOrDefault(item => item.Scope == scope && item.Batch.BatchId == batch.BatchId);
         if (priorBatch is not null)
         {
-            if (!priorBatch.Batch.Events.SequenceEqual(batch.Events))
+            if (!priorBatch.Batch.Events.SequenceEqual(batch.Events)
+                || !IsReplayOriginEqual(priorBatch.Batch.OriginCursor, batch.OriginCursor))
             {
-                throw new ArgumentException("A replay batch identity cannot be reused with different events.", nameof(batch));
+                throw new ArgumentException("A replay batch identity cannot be reused with different events or origin.", nameof(batch));
             }
 
-            return current;
+            return new PlayReplayAppendResult(current, 0);
         }
 
         var knownEvents = receipts.Where(item => item.Scope == scope)
-            .SelectMany(item => item.Batch.Events)
-            .GroupBy(item => item.EventId, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.First().Text, StringComparer.Ordinal);
+            .SelectMany(item => item.Batch.Events.Select(replayEvent => (Event: replayEvent, item.Batch.OriginCursor)))
+            .GroupBy(item => item.Event.EventId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
         foreach (var item in batch.Events)
         {
-            if (knownEvents.TryGetValue(item.EventId, out var text) && text != item.Text)
+            if (knownEvents.TryGetValue(item.EventId, out var known)
+                && (known.Event.Text != item.Text || !IsReplayOriginEqual(known.OriginCursor, batch.OriginCursor)))
             {
-                throw new ArgumentException("A replay event identity cannot be reused with different text.", nameof(batch));
+                throw new ArgumentException("A replay event identity cannot be reused with different text or origin.", nameof(batch));
             }
         }
+
+        var origin = batch.OriginCursor
+            ?? throw new InvalidOperationException("New identified replay requires the original observed cursor.");
+        if (!SessionLineage.IsLedgerAligned(current, sessionId, sceneId, sceneRevision, runtimeFingerprint)
+            || !SessionLineage.IsLedgerAligned(current, origin.Session.SessionId, origin.Session.SceneId,
+                origin.Session.SceneRevision, origin.Session.RuntimeFingerprint)
+            || origin.AppliedThroughSequence != Math.Max(current.LastKnownSequence, appliedThroughSequence))
+            throw new InvalidOperationException("Replay origin no longer matches the stored ledger.");
 
         var added = batch.Events.Where(item => !knownEvents.ContainsKey(item.EventId)).ToArray();
         var updated = current with
@@ -329,11 +359,18 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
                 : checked(Math.Max(current.LastKnownSequence, appliedThroughSequence) + added.Length),
             UpdatedAtUtc = DateTimeOffset.UtcNow
         };
+        // Re-read checkpoint under the ledger mutation lock, immediately before
+        // committing. A queue preflight alone cannot fence a direct lineage reset.
+        var checkpoint = await _browserStore.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(sessionId), cancellationToken);
+        if (checkpoint is null || checkpoint.AppliedThroughSequence < 0
+            || !SessionLineage.IsCheckpointAligned(checkpoint, origin.Session)
+            || origin.AppliedThroughSequence != Math.Max(current.LastKnownSequence, checkpoint.AppliedThroughSequence))
+            throw new InvalidOperationException("Replay origin changed before commit.");
         await _browserStore.SetAsync(PlayBrowserStateKeys.Ledger(sessionId), new ReplayLedgerState(
             1, updated, receipts.Append(new ScopedReplayBatch(scope, batch)).ToArray(),
                 SyncVersionAmbiguous: added.Length == 0 && (stored?.SyncVersionAmbiguous ?? true),
                 QueueSnapshotToken: added.Length == 0 ? stored?.QueueSnapshotToken ?? NewSnapshotToken() : NewSnapshotToken()), cancellationToken);
-        return updated;
+        return new PlayReplayAppendResult(updated, added.Length);
     }
 
     internal static void ValidateReplayBatch(PlayReplayBatch batch)
@@ -345,7 +382,20 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         {
             throw new ArgumentException("Replay requires a bounded batch with unique stable event identities.", nameof(batch));
         }
+        // Null remains readable only for pre-upgrade receipts; append rejects it.
+        if (batch.OriginCursor is { } origin
+            && (origin.Session is null || origin.AppliedThroughSequence < 0
+                || string.IsNullOrWhiteSpace(origin.Session.SessionId)
+                || string.IsNullOrWhiteSpace(origin.Session.SceneId)
+                || string.IsNullOrWhiteSpace(origin.Session.SceneRevision)
+                || string.IsNullOrWhiteSpace(origin.Session.RuntimeFingerprint)))
+            throw new ArgumentException("Replay origin must contain a complete session cursor.", nameof(batch));
     }
+
+    private static bool IsReplayOriginEqual(EngineSessionCursor? left, EngineSessionCursor? right)
+        => left is null ? right is null : right is not null
+            && left.AppliedThroughSequence == right.AppliedThroughSequence
+            && SessionLineage.IsSessionAligned(left.Session, right.Session);
 
     private static bool IsReplayIdentity(string? value) => value is { Length: > 0 and <= 80 }
         && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
@@ -368,17 +418,20 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
         try
         {
             var batches = new HashSet<(string, string)>();
-            var events = new Dictionary<(string, string), string>();
+            var events = new Dictionary<(string, string), (string Text, EngineSessionCursor? Origin)>();
             foreach (var receipt in stored.ReplayBatches)
             {
                 if (receipt is null || string.IsNullOrWhiteSpace(receipt.Scope)) throw MalformedLedger(sessionId);
                 ValidateReplayBatch(receipt.Batch);
+                if (receipt.Batch.OriginCursor is { } origin && origin.Session.SessionId != sessionId)
+                    throw MalformedLedger(sessionId);
                 if (!batches.Add((receipt.Scope, receipt.Batch.BatchId))) throw MalformedLedger(sessionId);
                 foreach (var item in receipt.Batch.Events)
                 {
-                    if (events.TryGetValue((receipt.Scope, item.EventId), out var text) && text != item.Text)
+                    if (events.TryGetValue((receipt.Scope, item.EventId), out var known)
+                        && (known.Text != item.Text || !IsReplayOriginEqual(known.Origin, receipt.Batch.OriginCursor)))
                         throw MalformedLedger(sessionId);
-                    events[(receipt.Scope, item.EventId)] = item.Text;
+                    events[(receipt.Scope, item.EventId)] = (item.Text, receipt.Batch.OriginCursor);
                 }
             }
         }

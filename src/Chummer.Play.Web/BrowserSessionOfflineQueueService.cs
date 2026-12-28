@@ -77,25 +77,31 @@ public sealed class BrowserSessionOfflineQueueService
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        BrowserSessionEventLogStore.ValidateReplayBatch(batch);
+        batch = batch with { Events = batch.Events.ToArray() };
+        if (batch.OriginCursor is { } origin && origin.Session.SessionId != sessionId)
+            throw new InvalidOperationException("Replay origin belongs to another session.");
         var sessionLock = GetSessionLock(sessionId);
         await sessionLock.WaitAsync(cancellationToken);
         try
         {
-            // Resume may initialize the ledger. Keep it inside the same mutation
-            // lock so concurrent first submissions cannot replace a committed batch.
-            var resume = await PlayWebApplication.ResolveResumeStateLockedAsync(
-                sessionId, _eventLogStore, _offlineCacheService, cancellationToken);
-            var session = resume.Session;
-            var appliedThroughSequence = Math.Max(resume.Ledger.LastKnownSequence, resume.Checkpoint?.AppliedThroughSequence ?? 0);
-            await EnsureStoredLineageAlignedAsync(session, cancellationToken);
-            var ledger = await _eventLogStore.AppendReplayBatchAsync(
-                session.SessionId, session.SceneId, session.SceneRevision, session.RuntimeFingerprint,
+            // Read only: replay must not repair/reset lineage before validating the
+            // edit's original cursor. The store checks duplicates before freshness.
+            var current = await _eventLogStore.GetExistingAsync(sessionId, cancellationToken)
+                ?? throw new InvalidOperationException("Replay requires an existing trusted session.");
+            var previousCheckpoint = await _offlineCacheService.GetCheckpointAsync(sessionId, cancellationToken);
+            var appliedThroughSequence = Math.Max(current.LastKnownSequence, previousCheckpoint?.AppliedThroughSequence ?? 0);
+            var result = await _eventLogStore.AppendReplayBatchWithOutcomeAsync(
+                sessionId, current.SceneId, current.SceneRevision, current.RuntimeFingerprint,
                 scope, batch, appliedThroughSequence, cancellationToken);
-            var checkpoint = new SyncCheckpoint(
-                session.SessionId, session.SceneId, session.SceneRevision, session.RuntimeFingerprint,
+            var ledger = result.Ledger;
+            bool appended = result.AppendedEventCount > 0;
+            var checkpoint = !appended && previousCheckpoint is not null ? previousCheckpoint : new SyncCheckpoint(
+                sessionId, ledger.SceneId, ledger.SceneRevision, ledger.RuntimeFingerprint,
                 Math.Max(appliedThroughSequence, ledger.LastKnownSequence), DateTimeOffset.UtcNow);
             // A failure here leaves the committed receipt available to the identical retry.
-            await _offlineCacheService.SetCheckpointAsync(checkpoint, cancellationToken);
+            // An exact accepted retry does not mutate checkpoint or ledger provenance.
+            if (appended) await _offlineCacheService.SetCheckpointAsync(checkpoint, cancellationToken);
             // Acknowledgement still targets the ledger version, not checkpoint high-water.
             return new OfflineQueueEnqueueResult(ledger, checkpoint, ledger.LastKnownSequence);
         }

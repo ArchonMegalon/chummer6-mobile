@@ -11,7 +11,8 @@ namespace Chummer.Play.Web;
 public sealed record PlayTurnCompanionReplayRequest(
     IReadOnlyList<string>? Events = null,
     string? BatchId = null,
-    IReadOnlyList<PlayReplayEvent>? IdentifiedEvents = null
+    IReadOnlyList<PlayReplayEvent>? IdentifiedEvents = null,
+    [property: System.Text.Json.Serialization.JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor? OriginCursor = null
 );
 
 public sealed record PlayTurnCompanionAcknowledgementRequest(PlayQueueSnapshot? QueueSnapshot = null);
@@ -195,14 +196,16 @@ public sealed class PlayTurnCompanionService
 
         PlayReplayBatch? batch = null;
         IReadOnlyList<string> normalizedEvents;
-        if (request.BatchId is not null || request.IdentifiedEvents is not null)
+        if (request.BatchId is not null || request.IdentifiedEvents is not null || request.OriginCursor is not null)
         {
             if (request.Events is { Count: > 0 })
                 throw new ArgumentException("Do not mix legacy and identified replay events.", nameof(request));
-            batch = new PlayReplayBatch(request.BatchId!, request.IdentifiedEvents?.ToArray()!);
+            batch = new PlayReplayBatch(request.BatchId!, request.IdentifiedEvents?.ToArray()!, request.OriginCursor);
             BrowserSessionEventLogStore.ValidateReplayBatch(batch);
             normalizedEvents = NormalizeReplayEvents(role, batch.Events.Select(item => item.Text).ToArray());
-            batch = batch with { Events = batch.Events.Select((item, index) => item with { Text = normalizedEvents[index] }).ToArray() };
+            // Identified receipts bind exact text. Never normalize an altered retry into a duplicate.
+            if (!batch.Events.Select(item => item.Text).SequenceEqual(normalizedEvents))
+                throw new ArgumentException("Identified replay text must already use the bounded event grammar.", nameof(request));
         }
         else
         {
@@ -253,7 +256,8 @@ public sealed class PlayTurnCompanionService
                     : $"Confirmed {normalizedEvents.Count} identified local receipt(s) in the server ledger.",
                 acceptedEventCount: normalizedEvents.Count,
                 deviceId,
-                cancellationToken);
+                cancellationToken,
+                preserveQueue: batch is not null);
             return batch is null ? response : response with
             {
                 RetrySafe = true,
@@ -268,10 +272,11 @@ public sealed class PlayTurnCompanionService
                 role,
                 accepted: false,
                 stale: true,
-                message: "Session lineage moved while replaying local receipts. Refresh trust, then replay on the current owner route.",
+                message: "Replay origin is missing or stale. Keep the original edits for review; do not rebind them to refreshed trust.",
                 acceptedEventCount: 0,
                 deviceId,
-                cancellationToken);
+                cancellationToken,
+                preserveQueue: batch is not null);
         }
     }
 
@@ -362,9 +367,11 @@ public sealed class PlayTurnCompanionService
         string sessionId,
         PlaySurfaceRole role,
         string? deviceId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveQueue = false)
     {
-        PlayResumeState resumeState = await PlayWebApplication.ResolveResumeStateAsync(
+        PlayResumeState resumeState = preserveQueue ? await ReadReplayResumeStateAsync(sessionId, cancellationToken)
+            : await PlayWebApplication.ResolveResumeStateAsync(
             sessionId,
             _eventLogStore,
             _offlineCacheService,
@@ -398,11 +405,24 @@ public sealed class PlayTurnCompanionService
         );
     }
 
+    private async Task<PlayResumeState> ReadReplayResumeStateAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        var ledger = await _eventLogStore.GetExistingAsync(sessionId, cancellationToken);
+        var checkpoint = await _offlineCacheService.GetCheckpointAsync(sessionId, cancellationToken);
+        var runtimeBundle = await _offlineCacheService.GetRuntimeBundleAsync(sessionId, cancellationToken);
+        // An unavailable view is never persisted and cannot authorize a new append.
+        ledger ??= new OfflineLedgerEnvelope(sessionId, "unavailable", "unavailable", "unavailable",
+            Array.Empty<string>(), 0, DateTimeOffset.UtcNow, null, 0);
+        return new PlayResumeState(new EngineSessionEnvelope(ledger.SessionId, ledger.SceneId,
+            ledger.SceneRevision, ledger.RuntimeFingerprint), ledger, checkpoint, runtimeBundle);
+    }
+
     private async Task<PlayTurnCompanionState> GetOrCreateStateAsync(
         string sessionId,
         PlaySurfaceRole role,
         string? deviceId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool persist = true)
     {
         string scopedKey = PlayBrowserStateKeys.TurnCompanion(sessionId, role, deviceId);
         PlayTurnCompanionState? state = await _browserStore.GetAsync<PlayTurnCompanionState>(
@@ -419,12 +439,12 @@ public sealed class PlayTurnCompanionService
             cancellationToken);
         if (legacyState is not null)
         {
-            await SaveStateAsync(sessionId, role, deviceId, legacyState, cancellationToken);
+            if (persist) await SaveStateAsync(sessionId, role, deviceId, legacyState, cancellationToken);
             return legacyState;
         }
 
         PlayTurnCompanionState seeded = PlayTurnCompanionProjector.CreateDefaultState(role);
-        await SaveStateAsync(sessionId, role, deviceId, seeded, cancellationToken);
+        if (persist) await SaveStateAsync(sessionId, role, deviceId, seeded, cancellationToken);
         return seeded;
     }
 
@@ -444,13 +464,15 @@ public sealed class PlayTurnCompanionService
         string message,
         int acceptedEventCount,
         string? deviceId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveQueue = false)
     {
-        PlayTurnCompanionContext context = await BuildContextAsync(sessionId, role, deviceId, cancellationToken);
+        PlayTurnCompanionContext context = await BuildContextAsync(sessionId, role, deviceId, cancellationToken, preserveQueue);
         PlayTurnCompanionProjection projection = PlayTurnCompanionProjector.Project(
             context,
-            await GetOrCreateStateAsync(sessionId, role, deviceId, cancellationToken));
+            await GetOrCreateStateAsync(sessionId, role, deviceId, cancellationToken, persist: !preserveQueue));
         var snapshot = role == PlaySurfaceRole.Observer ? null
+            : preserveQueue ? await _eventLogStore.ReadQueueSnapshotAsync(sessionId, cancellationToken)
             : await _eventLogStore.GetQueueSnapshotAsync(sessionId, cancellationToken);
         return new PlayTurnCompanionQueueStatusResponse(
             accepted,

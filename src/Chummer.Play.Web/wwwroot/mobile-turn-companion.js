@@ -1332,6 +1332,11 @@
       render(client);
       return;
     }
+    if (client.projection.canMutate === false || (client.projection.sync || {}).canReplayLocalQueue === false) {
+      client.statusMessage = "Replay is unavailable on this play surface. Local edits remain queued for review.";
+      render(client);
+      return;
+    }
 
     // A pre-upgrade text receipt may already have been submitted. Giving it a new
     // identity would silently make an uncertain action replayable a second time.
@@ -1342,22 +1347,67 @@
       render(client);
       return;
     }
+    var currentCursor = captureReplayCursor(client);
+    var originCursor = snapshotReplayCursor(client.localReplayQueue[0].originCursor);
+    var owner = client.localReplayQueue[0].replayOwner;
+    if (!currentCursor || client.localReplayQueue.some(function (item) {
+      return !snapshotReplayCursor(item.originCursor) || !validReplayOwner(item.replayOwner);
+    })) {
+      client.statusMessage = "Replay origin is unknown. Reconcile these edits with the owner; they remain queued for review.";
+      render(client);
+      return;
+    }
     if (!client.pendingReplayBatch) {
+      if (!sameReplayCursor(originCursor, currentCursor) || !sameReplayOwner(owner, client)) {
+        client.statusMessage = "Replay origin changed. Original edits remain queued for review.";
+        render(client);
+        return;
+      }
       var batchId = makeReplayIdentity();
       if (!batchId) {
         client.statusMessage = "Secure replay identities are unavailable. Keep this tab open and reconnect through a secure owner route.";
         render(client);
         return;
       }
+      var batchEvents = [];
+      for (var item of client.localReplayQueue.slice(0, 100)) {
+        if (!sameReplayCursor(originCursor, item.originCursor) || !sameReplayOwner(owner, item.replayOwner)) break;
+        batchEvents.push(Object.freeze({ eventId: item.eventId, text: item.text }));
+      }
       client.pendingReplayBatch = Object.freeze({
         batchId: batchId,
-        identifiedEvents: Object.freeze(client.localReplayQueue.slice(0, 100).map(function (item) {
-          return Object.freeze({ eventId: item.eventId, text: item.text });
-        }))
+        originCursor: originCursor,
+        replayOwner: Object.freeze({ sessionId: owner.sessionId, deviceId: owner.deviceId, roleName: owner.roleName }),
+        identifiedEvents: Object.freeze(batchEvents)
       });
       persistClientState(client);
     }
     var submitted = client.pendingReplayBatch;
+    if (!isReplayBatchCurrent(client, submitted)) {
+      client.statusMessage = "Replay binding changed or is unknown. Original edits remain queued for review.";
+      render(client);
+      return;
+    }
+    // A restored pending batch may not have the open tab's frozen objects.
+    // Freeze a validated copy before awaiting a reply so its identity cannot
+    // change underneath the exact bytes being acknowledged.
+    submitted = Object.freeze({
+      batchId: submitted.batchId,
+      originCursor: snapshotReplayCursor(submitted.originCursor),
+      replayOwner: Object.freeze({ sessionId: submitted.replayOwner.sessionId,
+        deviceId: submitted.replayOwner.deviceId, roleName: submitted.replayOwner.roleName }),
+      identifiedEvents: Object.freeze(submitted.identifiedEvents.map(function (item) {
+        return Object.freeze({ eventId: item.eventId, text: item.text });
+      }))
+    });
+    client.pendingReplayBatch = submitted;
+    // Only the identified replay contract crosses the wire, including for a
+    // restored batch. Never serialize continuity claims, tokens or extra fields.
+    var requestBody = JSON.stringify({
+      batchId: submitted.batchId,
+      identifiedEvents: submitted.identifiedEvents.map(function (item) { return { eventId: item.eventId, text: item.text }; }),
+      originCursor: snapshotReplayCursor(submitted.originCursor)
+    });
     client.networkBusy = true;
     client.statusMessage = "Replaying local receipts into the server queue.";
     render(client);
@@ -1366,16 +1416,20 @@
       var response = await fetch(replayRoute(client.sessionId, client.roleName, client.deviceId), {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(submitted)
+        body: requestBody
       });
       var payload = parseJson(await response.text());
       if (client.pendingReplayBatch !== submitted) {
         return; // The user cleared this private page while the request was pending.
       }
+      if (!isReplayBatchCurrent(client, submitted)) {
+        client.statusMessage = "Replay binding changed during confirmation. Original edits remain queued for review.";
+        return;
+      }
       if (!response.ok || !payload) {
         throw new Error("replay_failed");
       }
-      if (!payload.accepted) {
+      if (payload.accepted !== true || payload.stale === true) {
         client.statusMessage = payload.message || "Replay was not accepted. The submitted batch remains queued.";
         return;
       }
@@ -1865,6 +1919,12 @@
   }
 
   async function refreshNetworkSurfaces(client, statusMessage) {
+    if (client.pendingContinuityClaim) {
+      // Observe after the claim settles so reconnect cannot supersede its cursor.
+      client.pendingContinuityClaim.networkRefresh = { statusMessage: statusMessage };
+      return;
+    }
+
     client.networkBusy = true;
     client.statusMessage = statusMessage;
     render(client);
@@ -1972,6 +2032,9 @@
         client.pendingContinuityClaim = null;
         client.networkBusy = false;
         render(client);
+        if (context.networkRefresh) {
+          await refreshNetworkSurfaces(client, context.networkRefresh.statusMessage);
+        }
       }
     }
   }
@@ -2264,7 +2327,9 @@
       return;
     }
 
-    var event = Object.freeze({ eventId: makeReplayIdentity(), text: replayEvent });
+    var event = Object.freeze({ eventId: makeReplayIdentity(), text: replayEvent,
+      originCursor: captureReplayCursor(client),
+      replayOwner: Object.freeze({ sessionId: client.sessionId, deviceId: client.deviceId, roleName: client.roleName }) });
     client.localReplayQueue.push(event);
     if (historyEntry) {
       historyEntry.eventId = event.eventId;
@@ -2272,6 +2337,70 @@
     }
     persistClientState(client);
     return event;
+  }
+
+  function snapshotReplayCursor(cursor) {
+    var session = cursor && cursor.session;
+    if (!session || !Number.isSafeInteger(cursor.appliedThroughSequence) || cursor.appliedThroughSequence < 0
+        || !["sessionId", "sceneId", "sceneRevision", "runtimeFingerprint"].every(function (key) {
+          return typeof session[key] === "string" && session[key].trim().length > 0;
+        })) return null;
+    return Object.freeze({ session: Object.freeze({ sessionId: session.sessionId, sceneId: session.sceneId,
+      sceneRevision: session.sceneRevision, runtimeFingerprint: session.runtimeFingerprint }),
+      appliedThroughSequence: cursor.appliedThroughSequence });
+  }
+
+  function captureReplayCursor(client) {
+    var payload = client.continuityPayload;
+    var cursor = snapshotReplayCursor(payload && payload.projection && payload.projection.cursor);
+    return cursor && cursor.session.sessionId === client.sessionId
+      && (!payload.sessionId || payload.sessionId === client.sessionId) ? cursor : null;
+  }
+
+  function validReplayOwner(owner) {
+    return !!owner && ["sessionId", "deviceId", "roleName"].every(function (key) {
+      return typeof owner[key] === "string" && owner[key].trim().length > 0;
+    });
+  }
+
+  function sameReplayOwner(left, right) {
+    return validReplayOwner(left) && !!right && left.sessionId === right.sessionId
+      && left.deviceId === right.deviceId && left.roleName === right.roleName;
+  }
+
+  function sameReplayCursor(left, right) {
+    return !!snapshotReplayCursor(left) && !!snapshotReplayCursor(right)
+      && sameContinuityLineage(left.session, right.session) && left.appliedThroughSequence === right.appliedThroughSequence;
+  }
+
+  function isReplayBatchCurrent(client, batch) {
+    var current = captureReplayCursor(client);
+    var origin = snapshotReplayCursor(batch && batch.originCursor);
+    if (!current || !origin || !sameReplayOwner(batch.replayOwner, client)
+        || !sameContinuityLineage(origin.session, current.session)
+        || current.appliedThroughSequence < origin.appliedThroughSequence
+        || typeof batch.batchId !== "string" || !batch.batchId.trim()
+        || !Array.isArray(batch.identifiedEvents) || !batch.identifiedEvents.length || batch.identifiedEvents.length > 100) return false;
+    var submitted = new Map();
+    for (var item of batch.identifiedEvents) {
+      if (!item || typeof item.eventId !== "string" || !item.eventId.trim() || typeof item.text !== "string"
+          || submitted.has(item.eventId)) return false;
+      submitted.set(item.eventId, item);
+    }
+    var queuedIds = new Set();
+    var found = false;
+    for (var queued of client.localReplayQueue) {
+      if (!queued || queuedIds.has(queued.eventId)) return false;
+      queuedIds.add(queued.eventId);
+      var identified = submitted.get(queued.eventId);
+      if (!identified) continue;
+      if (identified.text !== queued.text || !sameReplayCursor(origin, queued.originCursor)
+          || !sameReplayOwner(batch.replayOwner, queued.replayOwner)) return false;
+      found = true;
+    }
+    // Already acknowledged members can be absent on a partial retry. Remaining
+    // members must still be the exact edits sent, never just matching IDs.
+    return found;
   }
 
   function makeReplayIdentity() {

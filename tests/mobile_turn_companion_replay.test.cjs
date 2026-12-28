@@ -32,11 +32,13 @@ function harness(fetch, observe = async () => {}, { elements = {}, renderSync = 
   return window.replayTests;
 }
 function client() {
-  return { sessionId: "synthetic-session", roleName: "player", deviceId: "synthetic-device",
+  const state = { sessionId: "synthetic-session", roleName: "player", deviceId: "synthetic-device",
     observerId: "synthetic-observer",
     localReplayQueue: [], pendingReplayBatch: null, networkBusy: false,
     queueSnapshot: null, pendingQueueAcknowledgement: null,
     projection: { history: { entries: [] }, trust: {}, sync: {} } };
+  state.continuityPayload = continuityState(state);
+  return state;
 }
 function ack(batch, ids = batch.identifiedEvents.map(item => item.eventId)) {
   return { accepted: true, retrySafe: true, acknowledgedBatchId: batch.batchId, acknowledgedEventIds: ids };
@@ -484,6 +486,373 @@ function continuityState(state, token = null, lineage = {}) {
       observedThroughSequence: 1, continuityToken: token } : null };
 }
 
+test("edits freeze an allowlisted origin cursor and replay sends only the identified contract", async () => {
+  const state = client();
+  const original = state.continuityPayload;
+  original.continuity = { continuityToken: "synthetic-private-claim" };
+  original.projection.cursor.continuityToken = "synthetic-private-cursor";
+  original.projection.cursor.session.authorization = "synthetic-private-credential";
+  let submitted;
+  const api = harness(async (_, request) => {
+    submitted = JSON.parse(request.body);
+    assert.doesNotMatch(request.body, /synthetic-private|authorization|continuityToken|replayOwner/);
+    return response(ack(submitted));
+  });
+  const event = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  assert.ok(Object.isFrozen(event));
+  assert.ok(Object.isFrozen(event.originCursor));
+  assert.ok(Object.isFrozen(event.originCursor.session));
+  assert.ok(Object.isFrozen(event.replayOwner));
+  state.continuityPayload = continuityState(state);
+  original.projection.cursor.session.sceneRevision = "changed-after-edit";
+  original.projection.cursor.appliedThroughSequence = 99;
+  await api.replayLocalQueue(state);
+  assert.deepEqual(Object.keys(submitted).sort(), ["batchId", "identifiedEvents", "originCursor"]);
+  assert.deepEqual(submitted.originCursor, continuityState(state).projection.cursor);
+  assert.deepEqual(submitted.identifiedEvents, [{ eventId: event.eventId, text: event.text }]);
+  assert.equal(state.localReplayQueue.length, 0);
+});
+
+for (const invalid of [null, {}, { session: {} }, ...[undefined, null, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1]
+  .map(appliedThroughSequence => ({ ...continuityState(client()).projection.cursor, appliedThroughSequence }))]) {
+  test(`unknown or invalid edit origin (${JSON.stringify(invalid)}) never acquires a later binding`, async () => {
+    const state = client();
+    state.continuityPayload.projection.cursor = invalid;
+    const api = harness(() => assert.fail("Unknown edit origin must not send"));
+    const event = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+    assert.equal(event.originCursor, null);
+    state.continuityPayload = continuityState(state);
+    await api.replayLocalQueue(state);
+    assert.equal(state.localReplayQueue[0], event);
+    assert.equal(state.pendingReplayBatch, null);
+    assert.match(state.statusMessage, /origin is unknown/);
+  });
+}
+
+for (const missing of ["sceneId", "sceneRevision", "runtimeFingerprint"]) {
+  test(`an edit without ${missing} stays unbound after fresh observation`, async () => {
+    const state = client();
+    delete state.continuityPayload.projection.cursor.session[missing];
+    const api = harness(() => assert.fail("Incomplete origin must not send"));
+    const event = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+    state.continuityPayload = continuityState(state);
+    await api.replayLocalQueue(state);
+    assert.equal(event.originCursor, null);
+    assert.equal(state.localReplayQueue[0], event);
+  });
+}
+
+for (const change of ["sessionId", "sceneId", "sceneRevision", "runtimeFingerprint", "sequence", "regressed sequence", "deviceId", "roleName", "missing cursor", "foreign payload"]) {
+  test(`a changed ${change} before replay retains the edit without sending`, async () => {
+    const state = client();
+    const api = harness(() => assert.fail("Local origin mismatch must not send"));
+    const history = { queued: true };
+    state.projection.history.entries.push(history);
+    const event = api.queueLocalEvent(state, "turn:metric:ammo:-1", history);
+    const origin = JSON.stringify(event);
+    changeReplayContext(state, change);
+    await api.replayLocalQueue(state);
+    assert.equal(JSON.stringify(event), origin);
+    assert.equal(state.localReplayQueue[0], event);
+    assert.equal(state.pendingReplayBatch, null);
+    assert.equal(history.queued, true);
+    assert.match(state.statusMessage, /origin.*(changed|unknown)/);
+  });
+}
+
+function changeReplayContext(state, change) {
+  if (change === "sequence") state.continuityPayload.projection.cursor.appliedThroughSequence++;
+  else if (change === "regressed sequence") state.continuityPayload.projection.cursor.appliedThroughSequence--;
+  else if (change === "missing cursor") state.continuityPayload = null;
+  else if (change === "foreign payload") state.continuityPayload.sessionId = "other-session";
+  else if (["deviceId", "roleName"].includes(change)) state[change] = "other-" + change;
+  else state.continuityPayload.projection.cursor.session[change] = "other-" + change;
+}
+
+for (const change of ["sessionId", "sceneId", "sceneRevision", "runtimeFingerprint", "regressed sequence", "deviceId", "roleName", "missing cursor"]) {
+  test(`a changed ${change} during replay cannot settle edits or install queue status`, async () => {
+    const state = client();
+    const pending = deferred();
+    let submitted;
+    const api = harness(async (_, request) => {
+      submitted = JSON.parse(request.body);
+      return pending.promise;
+    }, () => assert.fail("Mismatched confirmation must not observe or settle"));
+    api.applyServerQueueStatus(state, queueStatus("original-snapshot", 1, 1));
+    const history = { queued: true };
+    state.projection.history.entries.push(history);
+    const event = api.queueLocalEvent(state, "turn:metric:ammo:-1", history);
+    const replay = api.replayLocalQueue(state);
+    const frozenBatch = state.pendingReplayBatch;
+    changeReplayContext(state, change);
+    pending.resolve(response({ ...queueStatus("new-snapshot", 2, 2), ...ack(submitted) }));
+    await replay;
+    assert.equal(state.localReplayQueue[0], event);
+    assert.equal(state.pendingReplayBatch, frozenBatch);
+    assert.equal(history.queued, true);
+    assert.equal(state.queueSnapshot.token, "original-snapshot");
+    assert.equal(state.projection.pendingQueueCount, 1);
+    assert.equal(state.networkBusy, false);
+    assert.match(state.statusMessage, /changed during confirmation/);
+  });
+}
+
+test("a server stale-origin rejection retains the frozen batch, history and original queue snapshot", async () => {
+  const state = metricState();
+  const bodies = [];
+  const api = harness(async (_, request) => {
+    bodies.push(request.body);
+    return response({ ...queueStatus("diagnostic-snapshot", 9, 0, false, true),
+      message: "Replay origin sequence is stale." });
+  }, () => assert.fail("Rejected replay must not settle or observe"));
+  api.applyServerQueueStatus(state, queueStatus("original-snapshot", 1, 1));
+  api.adjustMetric(state, "physical", 1);
+  const edits = JSON.stringify(state.localReplayQueue);
+  const history = JSON.stringify(state.projection.history);
+  await api.replayLocalQueue(state);
+  await api.replayLocalQueue(state);
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0], bodies[1]);
+  assert.equal(JSON.stringify(state.localReplayQueue), edits);
+  assert.equal(JSON.stringify(state.projection.history), history);
+  assert.equal(state.queueSnapshot.token, "original-snapshot");
+  assert.equal(state.projection.pendingQueueCount, 1);
+  assert.match(state.statusMessage, /origin sequence is stale/);
+});
+
+for (const rejection of [{ accepted: true, stale: true }, { accepted: "true" }]) {
+  test(`invalid or stale acceptance ${JSON.stringify(rejection)} cannot settle identified edits`, async () => {
+    const state = client();
+    const api = harness(async (_, request) => response({ ...ack(JSON.parse(request.body)), ...rejection }));
+    const event = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+    await api.replayLocalQueue(state);
+    assert.deepEqual(state.localReplayQueue, [event]);
+    assert.ok(state.pendingReplayBatch);
+    assert.match(state.statusMessage, /not accepted/);
+  });
+}
+
+test("sequence advancement during an accepted request settles only the submitted origin", async () => {
+  const state = client();
+  const pending = deferred();
+  let submitted;
+  const api = harness(async (_, request) => {
+    submitted = JSON.parse(request.body);
+    return pending.promise;
+  });
+  const first = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  const replay = api.replayLocalQueue(state);
+  state.continuityPayload.projection.cursor.appliedThroughSequence = 2;
+  const second = api.queueLocalEvent(state, first.text);
+  pending.resolve(response(ack(submitted)));
+  await replay;
+  assert.deepEqual(state.localReplayQueue, [second]);
+  assert.equal(submitted.originCursor.appliedThroughSequence, 1);
+  assert.equal(second.originCursor.appliedThroughSequence, 2);
+  assert.equal(state.pendingReplayBatch, null);
+});
+
+test("lost response reconciles the exact batch after sequence advancement and keeps newer edits separate", async () => {
+  const state = client();
+  const bodies = [];
+  const api = harness(async (_, request) => {
+    bodies.push(request.body);
+    if (bodies.length === 1) throw new Error("synthetic reply lost after commit");
+    return response(ack(JSON.parse(request.body)));
+  });
+  const old = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  await api.replayLocalQueue(state);
+  state.continuityPayload.projection.cursor.appliedThroughSequence = 2;
+  const newer = api.queueLocalEvent(state, old.text);
+  await api.replayLocalQueue(state);
+  assert.equal(bodies[0], bodies[1]);
+  assert.equal(JSON.parse(bodies[1]).originCursor.appliedThroughSequence, 1);
+  assert.deepEqual(state.localReplayQueue, [newer]);
+  await api.replayLocalQueue(state);
+  assert.equal(JSON.parse(bodies[2]).originCursor.appliedThroughSequence, 2);
+  assert.deepEqual(JSON.parse(bodies[2]).identifiedEvents.map(item => item.eventId), [newer.eventId]);
+  assert.equal(state.localReplayQueue.length, 0);
+});
+
+test("partial acceptance retries the original batch after advancement without reattaching settled edits", async () => {
+  const state = client();
+  const bodies = [];
+  const api = harness(async (_, request) => {
+    bodies.push(request.body);
+    const batch = JSON.parse(request.body);
+    return response(ack(batch, bodies.length === 1 ? [batch.identifiedEvents[0].eventId] : undefined));
+  });
+  const first = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  const second = api.queueLocalEvent(state, first.text);
+  await api.replayLocalQueue(state);
+  assert.deepEqual(state.localReplayQueue, [second]);
+  state.continuityPayload.projection.cursor.appliedThroughSequence = 3;
+  const newer = api.queueLocalEvent(state, first.text);
+  await api.replayLocalQueue(state);
+  assert.equal(bodies[0], bodies[1]);
+  assert.deepEqual(state.localReplayQueue, [newer]);
+  assert.equal(state.pendingReplayBatch, null);
+});
+
+for (const change of ["sceneId", "sequence"]) {
+  test(`queued edits with a different ${change} cannot be co-batched`, async () => {
+    const state = client();
+    const bodies = [];
+    const api = harness(async (_, request) => {
+      bodies.push(JSON.parse(request.body));
+      return response(ack(bodies.at(-1)));
+    });
+    const first = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+    const firstContinuity = JSON.parse(JSON.stringify(state.continuityPayload));
+    changeReplayContext(state, change);
+    const second = api.queueLocalEvent(state, first.text);
+    const secondContinuity = state.continuityPayload;
+    state.continuityPayload = firstContinuity;
+    await api.replayLocalQueue(state);
+    assert.deepEqual(bodies[0].identifiedEvents.map(item => item.eventId), [first.eventId]);
+    assert.deepEqual(state.localReplayQueue, [second]);
+    await api.replayLocalQueue(state);
+    assert.equal(bodies.length, 1);
+    state.continuityPayload = secondContinuity;
+    await api.replayLocalQueue(state);
+    assert.deepEqual(bodies[1].identifiedEvents.map(item => item.eventId), [second.eventId]);
+    assert.notEqual(bodies[0].batchId, bodies[1].batchId);
+    assert.equal(state.localReplayQueue.length, 0);
+  });
+}
+
+test("fresh scene observed during a request retains both scene origins and blocks retry", async () => {
+  const state = client();
+  const pending = deferred();
+  let submitted;
+  let calls = 0;
+  const api = harness(async (_, request) => {
+    calls++;
+    submitted = JSON.parse(request.body);
+    return pending.promise;
+  });
+  const first = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  const replay = api.replayLocalQueue(state);
+  state.continuityPayload = continuityState(state, null, { sceneRevision: "revision-2" });
+  const second = api.queueLocalEvent(state, first.text);
+  pending.resolve(response(ack(submitted)));
+  await replay;
+  await api.replayLocalQueue(state);
+  assert.equal(calls, 1);
+  assert.deepEqual(state.localReplayQueue, [first, second]);
+  assert.equal(first.originCursor.session.sceneRevision, "revision-1");
+  assert.equal(second.originCursor.session.sceneRevision, "revision-2");
+});
+
+test("a restored queue retains its captured origin and refuses incompatible fresh lineage", async () => {
+  const state = client();
+  const bodies = [];
+  const api = harness(async (_, request) => {
+    bodies.push(JSON.parse(request.body));
+    return response(ack(bodies.at(-1)));
+  });
+  api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  state.localReplayQueue = JSON.parse(JSON.stringify(state.localReplayQueue));
+  const saved = JSON.stringify(state.localReplayQueue);
+  state.continuityPayload = continuityState(state, null, { sceneId: "fresh-scene" });
+  await api.replayLocalQueue(state);
+  assert.equal(bodies.length, 0);
+  assert.equal(JSON.stringify(state.localReplayQueue), saved);
+  state.continuityPayload = continuityState(state);
+  await api.replayLocalQueue(state);
+  assert.deepEqual(bodies[0].originCursor, JSON.parse(saved)[0].originCursor);
+  assert.equal(state.localReplayQueue.length, 0);
+});
+
+test("restored pending batches retry identical bytes and freeze sanitized copies before awaiting", async () => {
+  const state = client();
+  const bodies = [];
+  const pending = deferred();
+  const api = harness(async (_, request) => {
+    bodies.push(request.body);
+    if (bodies.length === 1) throw new Error("synthetic lost response");
+    return pending.promise;
+  });
+  api.queueLocalEvent(state, "turn:metric:ammo:-1");
+  await api.replayLocalQueue(state);
+  const restored = JSON.parse(JSON.stringify(state.pendingReplayBatch));
+  restored.continuityToken = "synthetic-private-batch";
+  restored.originCursor.session.authorization = "synthetic-private-session";
+  restored.identifiedEvents[0].continuityToken = "synthetic-private-event";
+  state.pendingReplayBatch = restored;
+  state.localReplayQueue = JSON.parse(JSON.stringify(state.localReplayQueue));
+  state.continuityPayload.projection.cursor.appliedThroughSequence = 2;
+  const replay = api.replayLocalQueue(state);
+  assert.equal(bodies[0], bodies[1]);
+  assert.doesNotMatch(bodies[1], /synthetic-private/);
+  assert.ok(Object.isFrozen(state.pendingReplayBatch.identifiedEvents[0]));
+  restored.batchId = "altered-restored-batch";
+  restored.originCursor.session.sceneId = "altered-restored-scene";
+  restored.identifiedEvents[0].text = "altered-restored-event";
+  pending.resolve(response(ack(JSON.parse(bodies[1]))));
+  await replay;
+  assert.equal(state.localReplayQueue.length, 0);
+});
+
+for (const legacy of ["identified edit", "pending batch"]) {
+  test(`restored ${legacy} with unknown origin is refused without migration or network`, async () => {
+    const state = client();
+    const api = harness(() => assert.fail("Unknown restored origin must not send"));
+    api.queueLocalEvent(state, "turn:metric:ammo:-1");
+    state.localReplayQueue = JSON.parse(JSON.stringify(state.localReplayQueue));
+    if (legacy === "identified edit") delete state.localReplayQueue[0].originCursor;
+    else state.pendingReplayBatch = { batchId: "legacy-batch", identifiedEvents: state.localReplayQueue.map(({ eventId, text }) => ({ eventId, text })) };
+    const saved = JSON.stringify([state.localReplayQueue, state.pendingReplayBatch]);
+    await api.replayLocalQueue(state);
+    assert.equal(JSON.stringify([state.localReplayQueue, state.pendingReplayBatch]), saved);
+    assert.match(state.statusMessage, /unknown/);
+  });
+}
+
+for (const change of ["text", "origin", "duplicate ID"]) {
+  test(`altered queued ${change} cannot be settled by an old acknowledgement or retried as a duplicate`, async () => {
+    const state = client();
+    const pending = deferred();
+    let submitted;
+    let calls = 0;
+    const api = harness(async (_, request) => {
+      calls++;
+      submitted = JSON.parse(request.body);
+      return pending.promise;
+    });
+    const history = { queued: true };
+    state.projection.history.entries.push(history);
+    api.queueLocalEvent(state, "turn:metric:ammo:-1", history);
+    const replay = api.replayLocalQueue(state);
+    state.localReplayQueue = JSON.parse(JSON.stringify(state.localReplayQueue));
+    if (change === "text") state.localReplayQueue[0].text += "-altered";
+    if (change === "origin") state.localReplayQueue[0].originCursor.appliedThroughSequence++;
+    if (change === "duplicate ID") state.localReplayQueue.push(state.localReplayQueue[0]);
+    const altered = JSON.stringify(state.localReplayQueue);
+    pending.resolve(response(ack(submitted)));
+    await replay;
+    state.continuityPayload.projection.cursor.appliedThroughSequence = 2;
+    await api.replayLocalQueue(state);
+    assert.equal(calls, 1);
+    assert.equal(JSON.stringify(state.localReplayQueue), altered);
+    assert.equal(history.queued, true);
+    assert.ok(state.pendingReplayBatch);
+  });
+}
+
+test("observational and no-replay surfaces preserve queued edits without sending", async () => {
+  for (const blocked of ["canMutate", "canReplayLocalQueue"]) {
+    const state = client();
+    const api = harness(() => assert.fail("Disabled replay must not send"));
+    const event = api.queueLocalEvent(state, "turn:metric:ammo:-1");
+    if (blocked === "canMutate") state.projection.canMutate = false;
+    else state.projection.sync.canReplayLocalQueue = false;
+    await api.replayLocalQueue(state);
+    assert.deepEqual(state.localReplayQueue, [event]);
+    assert.equal(state.pendingReplayBatch, null);
+  }
+});
+
 for (const reason of ["session not bootstrapped", "session lineage changed"]) {
   for (const priorClaim of [false, true]) {
     test(`HTTP 200 claim rejection (${reason}, prior claim ${priorClaim}) never installs diagnostic continuity`, async () => {
@@ -558,6 +927,109 @@ test("explicitly accepted current-device/current-lineage claim installs once wit
   assert.equal(elements["turn-continuity-token"].textContent, "accepted-token");
   assert.deepEqual(state.localReplayQueue, [event]);
   assert.equal(state.pendingReplayBatch, null);
+  assert.equal(state.networkBusy, false);
+});
+
+for (const replyOrder of ["reconnect first", "claim first"]) {
+  test(`reconnect waits for a pending claim with ${replyOrder} replies and never repeats the POST`, async () => {
+    const state = client();
+    const prior = continuityState(state);
+    state.continuityPayload = prior;
+    const pendingClaim = deferred();
+    const pendingQueue = deferred();
+    const requests = [];
+    const elements = { "turn-continuity-status": {}, "turn-continuity-token": {} };
+    const api = harness(async (url, request) => {
+      requests.push({ url, request });
+      if (request) {
+        assert.equal(url, "/api/play/continuity/claim");
+        assert.equal(request.method, "POST");
+        assert.deepEqual(JSON.parse(request.body), { cursor: prior.projection.cursor, role: state.roleName,
+          deviceId: state.deviceId, observerId: state.observerId });
+        return pendingClaim.promise;
+      }
+      if (url.includes("/queue-status?")) return pendingQueue.promise;
+      assert.equal(url, "/api/play/observe/synthetic-session");
+      assert.equal(state.continuityPayload.continuity.continuityToken, "accepted-token");
+      return response(continuityState(state, "accepted-token"));
+    }, null, { elements, renderContinuity: true });
+    api.queueLocalEvent(state, "quick-action:player-mark-ready");
+    const event = state.localReplayQueue[0];
+    const claim = api.claimContinuityOnThisDevice(state);
+    await api.refreshNetworkSurfaces(state, "Reconnect detected.");
+    await api.refreshNetworkSurfaces(state, "Reconnect detected again.");
+    assert.equal(requests.length, 1);
+    assert.equal(state.continuityPayload, prior);
+    assert.equal(state.networkBusy, true);
+    if (replyOrder === "reconnect first") {
+      pendingQueue.resolve(response(queueStatus("reconnected-queue", 1, 0)));
+      await new Promise(setImmediate);
+      assert.equal(requests.length, 1);
+      assert.equal(state.continuityPayload, prior);
+    }
+    pendingClaim.resolve(response({ ...continuityState(state, "accepted-token"), accepted: true, stale: false }));
+    await new Promise(setImmediate);
+    assert.equal(elements["turn-continuity-token"].textContent, "accepted-token");
+    if (replyOrder === "claim first") {
+      assert.equal(state.networkBusy, true);
+      pendingQueue.resolve(response(queueStatus("reconnected-queue", 1, 0)));
+    }
+    await claim;
+    assert.equal(requests.length, 3);
+    assert.equal(requests.filter(item => item.request).length, 1);
+    assert.equal(state.continuityPayload.continuity.continuityToken, "accepted-token");
+    assert.equal(elements["turn-continuity-status"].textContent, "Claimed on this device");
+    assert.equal(state.queueSnapshot.token, "reconnected-queue");
+    assert.equal(state.pendingContinuityClaim, null);
+    assert.equal(state.networkBusy, false);
+    assert.deepEqual(state.localReplayQueue, [event]);
+    assert.equal(state.pendingReplayBatch, null);
+  });
+}
+
+test("a reconnect already in progress prevents a concurrent claim POST", async () => {
+  const state = client();
+  state.continuityPayload = continuityState(state);
+  const pendingQueue = deferred();
+  const requests = [];
+  const api = harness(async (url, request) => {
+    requests.push({ url, request });
+    assert.equal(request, undefined);
+    if (url.includes("/queue-status?")) return pendingQueue.promise;
+    assert.equal(url, "/api/play/observe/synthetic-session");
+    return response(continuityState(state));
+  }, null);
+  const reconnect = api.refreshNetworkSurfaces(state, "Reconnect detected.");
+  await api.claimContinuityOnThisDevice(state);
+  pendingQueue.resolve(response(queueStatus("reconnected-queue", 1, 0)));
+  await reconnect;
+  assert.equal(requests.length, 2);
+  assert.equal(state.continuityPayload.continuity, null);
+  assert.equal(state.networkBusy, false);
+});
+
+test("clearing private state cancels reconnects deferred behind a pending claim", async () => {
+  const state = client();
+  state.continuityPayload = continuityState(state);
+  const accepted = { ...continuityState(state, "old-reply-token"), accepted: true, stale: false };
+  const pendingClaim = deferred();
+  const requests = [];
+  const api = harness(async (url, request) => {
+    requests.push({ url, request });
+    assert.equal(url, "/api/play/continuity/claim");
+    assert.equal(request.method, "POST");
+    return pendingClaim.promise;
+  }, null);
+  const claim = api.claimContinuityOnThisDevice(state);
+  await api.refreshNetworkSurfaces(state, "Reconnect detected.");
+  api.clearPrivateDeviceData(state, false);
+  const clearedStatus = state.statusMessage;
+  pendingClaim.resolve(response(accepted));
+  await claim;
+  assert.equal(requests.length, 1);
+  assert.equal(state.continuityPayload, null);
+  assert.equal(state.statusMessage, clearedStatus);
+  assert.equal(state.pendingContinuityClaim, null);
   assert.equal(state.networkBusy, false);
 });
 
