@@ -1,7 +1,8 @@
 # Private companion replay identities
 
-The normal private turn companion submits `batchId` and `identifiedEvents`
-(`eventId`, `text`) to its existing replay route. IDs are generated once using
+The identified replay route accepts `batchId`, `identifiedEvents` (`eventId`,
+`text`), and `originCursor` from the existing continuity `projection.cursor`.
+IDs are generated once using
 browser cryptographic randomness. A pending batch is frozen, retained for an
 unconfirmed retry, and limited to 100 events. Actions added during that request
 remain queued. A reply settles only IDs from that submitted batch, with a
@@ -9,8 +10,8 @@ matching `acknowledgedBatchId`, `retrySafe: true`, and explicit
 `acknowledgedEventIds`. Counts alone cannot settle an identified batch.
 
 The server stores the ledger and scoped batch receipts in one atomic value at
-the existing ledger key. Replay uses the existing session mutation semaphore,
-including resume initialization. The identity scope is the existing trusted
+the existing ledger key. Replay uses the existing session mutation semaphore
+and requires a previously established ledger and checkpoint. The identity scope is the existing trusted
 session / role / device route; a device ID is not authentication. Matching
 retries return the original identities without advancing the sequence or
 appending again. Reusing an ID with different content is rejected. Different
@@ -37,6 +38,90 @@ submitted actions. Malformed or unknown stored replay formats fail closed and
 are retained for recovery. Receipts are retained for the ledger's lifetime;
 an older server binary cannot safely read the new wrapper, so rollback must
 retain the upgraded reader or use an explicitly reviewed recovery procedure.
+
+## Origin-bound identified replay (managed wire contract)
+
+The additive request field uses the package cursor shape, with no new shared
+package contract or event grammar:
+
+```json
+{
+  "batchId": "synthetic-batch",
+  "identifiedEvents": [{ "eventId": "synthetic-event", "text": "turn:metric:ammo:-1" }],
+  "originCursor": {
+    "session": {
+      "sessionId": "synthetic-session",
+      "sceneId": "synthetic-scene",
+      "sceneRevision": "synthetic-revision",
+      "runtimeFingerprint": "synthetic-runtime"
+    },
+    "appliedThroughSequence": 12
+  }
+}
+```
+
+The browser must copy the trusted cursor **when each edit is made**, then retain
+that copy with its identity. Refresh, reconnect, status observation, and retry
+must never replace it. A submitted batch has one origin: only edits with the
+same session, scene, revision, runtime fingerprint, and observed sequence may
+share it. Unknown legacy origins require owner review; refresh cannot stamp
+them retroactively. Copy the cursor only, never the containing continuity
+payload, continuity token, grant, cookie, or credential. This managed change
+does not implement browser capture or grouping; that worker must integrate this
+wire contract and validate the memory-only lifecycle independently.
+
+For a new identified batch the server checks all four lineage fields and exact
+observed sequence against the stored ledger and checkpoint high-water mark
+(`max(ledger.lastKnownSequence, checkpoint.appliedThroughSequence)`). A cursor
+ahead of or behind that value is stale. Missing origins and missing persisted
+session state cannot initialize or rebind a replay. The queue holds the server
+session lock. The event store compares against the current ledger under its
+mutation lock, and rereads the checkpoint immediately before the atomic ledger /
+receipt write. It never uses replay to reset a newer ledger. Rejected identified
+responses are stale, acknowledge no identities, and retain the original server
+bytes and client edits for review. Their response construction does not repair
+lineage or migrate queue snapshot tokens.
+
+An already accepted **exact batch** is checked before current-origin freshness.
+Its ordered IDs, exact text, and original lineage/sequence must match its durable
+receipt. It can therefore reconcile after a lost response, sequence advancement,
+acknowledgement, or restart without appending or rewriting the checkpoint. The
+store returns an explicit append count so a competing ledger advance cannot be
+mistaken for this retry's mutation. Altered origin, IDs, order, or text is an
+identity conflict; whitespace is not normalized into an accepted duplicate.
+Reusing an event ID in another batch cannot change its origin. Regrouping old
+events under a fresh batch ID is subject to new-batch freshness checks.
+
+Version-1 receipts without `originCursor` remain readable. Only their exact
+already accepted batch can reconcile with the same absent origin; attaching a
+new cursor is an identity conflict. New originless identified submissions fail
+closed. Explicit text-only `events` compatibility remains non-idempotent with
+`retrySafe: false`; upgraded clients must never use it as a fallback for stale or
+unknown identified edits. Existing acknowledgement snapshot checks, observer
+gating, private browser storage restrictions, and role/device scope remain.
+
+Limits: a plain cursor is a concurrency precondition, not a credential or proof
+of edit time. The server cannot detect a client falsely labelling entirely new
+events with one cursor; browser per-edit capture and grouping are essential.
+The session and ledger locks coordinate this process only. Checkpoint and ledger
+storage remain separate: this adds a final checkpoint read, not a distributed
+transaction or protection from out-of-process/raw-store writers after that read.
+Rollback must retain this origin-aware reader and append validation; older
+binaries ignore the new field and cannot safely enforce the binding.
+
+Managed regression additions cover absent/invented origins, changed scenes and
+same-session revisions, runtime changes, future/behind/checkpoint sequence
+mismatches, changes between preflight and append, unchanged stored bytes on
+rejection, wire round-trip, exact retries after restart and advancement, altered
+content/origin/order, and mixed known-event origins. Existing acknowledgement
+fixtures now capture an origin once per new batch and keep it for retries;
+legacy tokenless receipt fixtures remain unchanged.
+
+This worker executed 17 existing local static privacy/install contract checks
+(two JavaScript-executing cases deselected) and `git diff --check`, all passing.
+Managed regression cases, package compilation, browser integration, and native
+tests were **not executed**. The controller owns pinned-package builds and
+integration; the historical verification notes below do not validate this change.
 
 ## Server acknowledgement snapshots (M01)
 

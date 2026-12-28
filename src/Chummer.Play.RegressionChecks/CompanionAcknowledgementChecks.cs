@@ -41,13 +41,13 @@ internal static class CompanionAcknowledgementChecks
 
     private static async Task DelayedAcknowledgementAsync(string root, string nextText)
     {
-        var firstBatch = new PlayReplayBatch("batch-a", [new("event-a", Text)]);
-        var nextBatch = new PlayReplayBatch("batch-b", [new("event-b", nextText)]);
+        var firstBatch = await BoundAsync(root, new PlayReplayBatch("batch-a", [new("event-a", Text)]));
         var first = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, firstBatch);
         var oldSnapshot = await ConfirmAsync(root, first.Ledger);
         var settled = await SyncAsync(root, oldSnapshot);
         Assert(settled.AcceptedEventCount == 1 && settled.Ledger.PendingEvents.Count == 0, "setup must settle A");
 
+        var nextBatch = await BoundAsync(root, new PlayReplayBatch("batch-b", [new("event-b", nextText)]));
         var next = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, nextBatch);
         Assert(first.AppliedThroughSequence == 1 && next.AppliedThroughSequence == 2, "distinct batches must advance the version");
         var delayed = await SyncAsync(root, oldSnapshot);
@@ -68,8 +68,8 @@ internal static class CompanionAcknowledgementChecks
 
     private static async Task PartialAcknowledgementAsync(string root)
     {
-        var batch = new PlayReplayBatch("partial-batch",
-            [new("event-1", Text), new("event-2", Text), new("event-3", "tail")]);
+        var batch = await BoundAsync(root, new PlayReplayBatch("partial-batch",
+            [new("event-1", Text), new("event-2", Text), new("event-3", "tail")]));
         var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
         var incomplete = await SyncAsync(root, await ConfirmAsync(root, queued.Ledger, [Text]));
         Assert(incomplete.AcceptedEventCount == 0 && incomplete.Ledger.PendingEvents.Count == 3,
@@ -115,7 +115,7 @@ internal static class CompanionAcknowledgementChecks
     private static async Task FutureSnapshotAsync(string root)
     {
         var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope,
-            new PlayReplayBatch("future-batch", [new("future-event", Text)]));
+            await BoundAsync(root, new PlayReplayBatch("future-batch", [new("future-event", Text)])));
         var future = new PlaySyncRequest(new EngineSessionCursor(Snapshot(queued.Ledger).Cursor.Session, 100), [Text]);
         var confirmed = await ConfirmAsync(root, queued.Ledger);
         var rejected = await SyncAsync(root, confirmed with { Request = future });
@@ -127,7 +127,7 @@ internal static class CompanionAcknowledgementChecks
     private static async Task ConcurrentLedgerMutationAsync(string root)
     {
         var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope,
-            new PlayReplayBatch("race-batch", [new("race-event", Text)]));
+            await BoundAsync(root, new PlayReplayBatch("race-batch", [new("race-event", Text)])));
         TaskCompletionSource beforeCommit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var writer = new BrowserSessionEventLogStore(new FileSystemBrowserKeyValueStore(root, async _ =>
@@ -158,7 +158,7 @@ internal static class CompanionAcknowledgementChecks
 
     private static async Task CompanionUsesLedgerVersionAsync(string root)
     {
-        var batch = new PlayReplayBatch("checkpoint-batch", [new("checkpoint-event", Text)]);
+        var batch = await BoundAsync(root, new PlayReplayBatch("checkpoint-batch", [new("checkpoint-event", Text)]));
         var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
         var ledger = queued.Ledger;
         var cache = new BrowserSessionOfflineCacheService(new FileSystemBrowserKeyValueStore(root));
@@ -182,7 +182,7 @@ internal static class CompanionAcknowledgementChecks
             "valid acknowledgement must preserve the checkpoint high-water mark");
         await AssertPendingAsync(root);
         var next = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope,
-            new PlayReplayBatch("checkpoint-next-batch", [new("checkpoint-next-event", Text)]));
+            await BoundAsync(root, new PlayReplayBatch("checkpoint-next-batch", [new("checkpoint-next-event", Text)])));
         Assert(next.AppliedThroughSequence == 101 && next.Checkpoint.AppliedThroughSequence == 101
             && (await AssertPendingAsync(root, Text)).LastKnownSequence == 101,
             "the next distinct event must advance from checkpoint 100 to 101");
@@ -223,7 +223,7 @@ internal static class CompanionAcknowledgementChecks
 
     private static async Task FailedAcknowledgementAsync(string root)
     {
-        var batch = new PlayReplayBatch("failure-batch", [new("failure-event", Text)]);
+        var batch = await BoundAsync(root, new PlayReplayBatch("failure-batch", [new("failure-event", Text)]));
         var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
         var snapshot = await ConfirmAsync(root, queued.Ledger);
         var failing = new BrowserSessionEventLogStore(new FileSystemBrowserKeyValueStore(root,
@@ -243,14 +243,25 @@ internal static class CompanionAcknowledgementChecks
             "acknowledgement failure and recovery must preserve durable replay receipts");
     }
 
+    private static async Task<EngineSessionCursor> OriginAsync(string root)
+    {
+        var store = new FileSystemBrowserKeyValueStore(root);
+        var resume = await PlayWebApplication.ResolveResumeStateAsync(Session,
+            new BrowserSessionEventLogStore(store), new BrowserSessionOfflineCacheService(store), default);
+        return new EngineSessionCursor(resume.Session, Math.Max(resume.Ledger.LastKnownSequence,
+            resume.Checkpoint?.AppliedThroughSequence ?? 0));
+    }
+
+    private static async Task<PlayReplayBatch> BoundAsync(string root, PlayReplayBatch batch)
+        => batch with { OriginCursor = await OriginAsync(root) };
+
     private sealed record ConfirmedRequest(PlaySyncRequest Request, PlayQueueSnapshot Reference);
 
     private static async Task EndpointRetriesOriginalSnapshotAsync(string root)
     {
         await using var app = BuildEndpointApp(root);
         var service = app.Services.GetRequiredService<PlayTurnCompanionService>();
-        var batchA = new PlayTurnCompanionReplayRequest(BatchId: "post-a", IdentifiedEvents: [new("post-event-a", Text)]);
-        var batchB = new PlayTurnCompanionReplayRequest(BatchId: "post-b", IdentifiedEvents: [new("post-event-b", Text)]);
+        var batchA = new PlayTurnCompanionReplayRequest(BatchId: "post-a", IdentifiedEvents: [new("post-event-a", Text)], OriginCursor: await OriginAsync(root));
         await service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, batchA, "owner-a");
         var status = (await EndpointAsync(app, "GET", "/api/play/turn-companion/{sessionId}/queue-status"))
             .Deserialize<PlayTurnCompanionQueueStatusResponse>(JsonOptions)!;
@@ -259,6 +270,7 @@ internal static class CompanionAcknowledgementChecks
             .Deserialize<PlayTurnCompanionQueueStatusResponse>(JsonOptions)!;
         Assert(first.Accepted && first.AcceptedEventCount == 1, "mapped POST must acknowledge the confirmed A snapshot");
         // Lose the first reply. B arrives before the identical POST is retried.
+        var batchB = new PlayTurnCompanionReplayRequest(BatchId: "post-b", IdentifiedEvents: [new("post-event-b", Text)], OriginCursor: await OriginAsync(root));
         await service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, batchB, "owner-a");
         var retry = (await EndpointAsync(app, "POST", "/api/play/turn-companion/{sessionId}/acknowledge", request))
             .Deserialize<PlayTurnCompanionQueueStatusResponse>(JsonOptions)!;
@@ -344,7 +356,7 @@ internal static class CompanionAcknowledgementChecks
     private static async Task SyncEndpointReportsAuthoritativeVersionAsync(string root)
     {
         await using var app = BuildEndpointApp(root);
-        var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, new("sync-a", [new("sync-event-a", Text)]));
+        var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, await BoundAsync(root, new("sync-a", [new("sync-event-a", Text)])));
         var cache = new BrowserSessionOfflineCacheService(new FileSystemBrowserKeyValueStore(root));
         var ledger = queued.Ledger;
         await cache.SetCheckpointAsync(new(Session, ledger.SceneId, ledger.SceneRevision, ledger.RuntimeFingerprint, 100, DateTimeOffset.UtcNow));
@@ -369,7 +381,7 @@ internal static class CompanionAcknowledgementChecks
             new PlaySyncRequest(rejected.Projection.Cursor, [Text]), reference.Token)).Deserialize<PlaySyncResponse>(JsonOptions)!;
         Assert(accepted.Accepted && !accepted.Stale && accepted.AcceptedEventCount == 1,
             "mapped header and authoritative cursor must allow a refreshed sync");
-        await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, new("sync-b", [new("sync-event-b", Text)]));
+        await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, await BoundAsync(root, new("sync-b", [new("sync-event-b", Text)])));
         var delayed = (await EndpointAsync(app, "POST", PlayApiRoutes.Sync, original, reference.Token))
             .Deserialize<PlaySyncResponse>(JsonOptions)!;
         Assert(!delayed.Accepted && delayed.Stale && delayed.AcceptedEventCount == 0, "sync POST retry must report stale and preserve B");
@@ -382,7 +394,7 @@ internal static class CompanionAcknowledgementChecks
         var handler = new EndpointHttpHandler(app);
         using var http = new HttpClient(handler) { BaseAddress = new Uri("http://synthetic.invalid") };
         var client = new BrowserSessionApiClient(http);
-        var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, new("client-a", [new("client-event-a", Text)]));
+        var queued = await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, await BoundAsync(root, new("client-a", [new("client-event-a", Text)])));
         var request = Snapshot(queued.Ledger);
         var status = await client.GetQueueStatusAsync(Session, PlaySurfaceRole.Player, "owner-a");
         Assert(handler.Reads == 1 && handler.Writes == 0 && status.QueueSnapshot?.PendingEventCount == 1,
@@ -397,7 +409,7 @@ internal static class CompanionAcknowledgementChecks
         Assert(status.QueueSnapshot == refresh.QueueSnapshot, "a refused sync must leave the reviewed queue unchanged");
         var first = await client.SyncQueueSnapshotAsync(request, status.QueueSnapshot);
         Assert(first.Response.Accepted && first.Response.AcceptedEventCount == 1, "owned client must transmit the confirmed reference header");
-        await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, new("client-b", [new("client-event-b", Text)]));
+        await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, await BoundAsync(root, new("client-b", [new("client-event-b", Text)])));
         var retry = await client.SyncQueueSnapshotAsync(request, status.QueueSnapshot);
         Assert(handler.Reads == 1 && handler.Writes == 4, "the typed client must not refresh or replay a write automatically");
         Assert(!retry.Response.Accepted && retry.Response.Stale && retry.Response.AcceptedEventCount == 0,
@@ -439,7 +451,7 @@ internal static class CompanionAcknowledgementChecks
 
     private static async Task AcknowledgementCheckpointFailureAsync(string root)
     {
-        var batch = new PlayReplayBatch("checkpoint-ack-a", [new("checkpoint-ack-event-a", Text)]);
+        var batch = await BoundAsync(root, new PlayReplayBatch("checkpoint-ack-a", [new("checkpoint-ack-event-a", Text)]));
         await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
         var status = await Create(root).Service.GetQueueStatusAsync(Session, PlaySurfaceRole.Player);
         var request = new PlayTurnCompanionAcknowledgementRequest(status.QueueSnapshot);
@@ -460,7 +472,7 @@ internal static class CompanionAcknowledgementChecks
         Assert(!retry.Accepted && retry.Stale && retry.AcceptedEventCount == 0, "retry must expose already changed snapshot without replay");
         await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, batch);
         await AssertPendingAsync(root);
-        await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, new("checkpoint-ack-b", [new("checkpoint-ack-event-b", Text)]));
+        await Create(root).Queue.EnqueueReplayBatchAsync(Session, Scope, await BoundAsync(root, new("checkpoint-ack-b", [new("checkpoint-ack-event-b", Text)])));
         var delayed = await Create(root).Service.AcknowledgePendingQueueAsync(Session, PlaySurfaceRole.Player, request: request);
         Assert(!delayed.Accepted && delayed.Stale, "checkpoint failure retry must not consume later B");
         await AssertPendingAsync(root, Text);
