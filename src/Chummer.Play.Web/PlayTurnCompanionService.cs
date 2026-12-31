@@ -12,7 +12,8 @@ public sealed record PlayTurnCompanionReplayRequest(
     IReadOnlyList<string>? Events = null,
     string? BatchId = null,
     IReadOnlyList<PlayReplayEvent>? IdentifiedEvents = null,
-    [property: System.Text.Json.Serialization.JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor? OriginCursor = null
+    [property: System.Text.Json.Serialization.JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor? OriginCursor = null,
+    PlayReplayContinuation? Continuation = null
 );
 
 public sealed record PlayTurnCompanionAcknowledgementRequest(PlayQueueSnapshot? QueueSnapshot = null);
@@ -29,7 +30,8 @@ public sealed record PlayTurnCompanionQueueStatusResponse(
     bool RetrySafe = false,
     string? AcknowledgedBatchId = null,
     IReadOnlyList<string>? AcknowledgedEventIds = null,
-    PlayQueueSnapshot? QueueSnapshot = null
+    PlayQueueSnapshot? QueueSnapshot = null,
+    PlayReplayAdvanceReceipt? AdvanceReceipt = null
 );
 
 public sealed class PlayTurnCompanionService
@@ -196,11 +198,12 @@ public sealed class PlayTurnCompanionService
 
         PlayReplayBatch? batch = null;
         IReadOnlyList<string> normalizedEvents;
-        if (request.BatchId is not null || request.IdentifiedEvents is not null || request.OriginCursor is not null)
+        if (request.BatchId is not null || request.IdentifiedEvents is not null || request.OriginCursor is not null || request.Continuation is not null)
         {
             if (request.Events is { Count: > 0 })
                 throw new ArgumentException("Do not mix legacy and identified replay events.", nameof(request));
-            batch = new PlayReplayBatch(request.BatchId!, request.IdentifiedEvents?.ToArray()!, request.OriginCursor);
+            batch = new PlayReplayBatch(request.BatchId!, request.IdentifiedEvents?.ToArray()!, request.OriginCursor,
+                Continuation: request.Continuation);
             BrowserSessionEventLogStore.ValidateReplayBatch(batch);
             normalizedEvents = NormalizeReplayEvents(role, batch.Events.Select(item => item.Text).ToArray());
             // Identified receipts bind exact text. Never normalize an altered retry into a duplicate.
@@ -226,11 +229,13 @@ public sealed class PlayTurnCompanionService
 
         try
         {
+            PlayReplayAdvanceReceipt? advanceReceipt = null;
             if (batch is not null)
             {
                 // Same owner route boundary as TurnCompanion state; device IDs are not authentication.
                 string scope = $"{role}:{(string.IsNullOrWhiteSpace(deviceId) ? "unclaimed" : deviceId.Trim())}";
-                await _offlineQueueService.EnqueueReplayBatchAsync(sessionId, scope, batch, cancellationToken);
+                var result = await _offlineQueueService.EnqueueReplayBatchAsync(sessionId, scope, batch, cancellationToken);
+                advanceReceipt = result.AdvanceReceipt;
             }
             else
             {
@@ -257,7 +262,8 @@ public sealed class PlayTurnCompanionService
                 acceptedEventCount: normalizedEvents.Count,
                 deviceId,
                 cancellationToken,
-                preserveQueue: batch is not null);
+                preserveQueue: batch is not null,
+                advanceReceipt: advanceReceipt);
             return batch is null ? response : response with
             {
                 RetrySafe = true,
@@ -368,10 +374,9 @@ public sealed class PlayTurnCompanionService
         PlaySurfaceRole role,
         string? deviceId,
         CancellationToken cancellationToken,
-        bool preserveQueue = false)
+        PlayResumeState? resumeState = null)
     {
-        PlayResumeState resumeState = preserveQueue ? await ReadReplayResumeStateAsync(sessionId, cancellationToken)
-            : await PlayWebApplication.ResolveResumeStateAsync(
+        resumeState ??= await PlayWebApplication.ResolveResumeStateAsync(
             sessionId,
             _eventLogStore,
             _offlineCacheService,
@@ -408,7 +413,8 @@ public sealed class PlayTurnCompanionService
     private async Task<PlayResumeState> ReadReplayResumeStateAsync(string sessionId, CancellationToken cancellationToken)
     {
         var ledger = await _eventLogStore.GetExistingAsync(sessionId, cancellationToken);
-        var checkpoint = await _offlineCacheService.GetCheckpointAsync(sessionId, cancellationToken);
+        // Replay response reads must not prune a missing or invalid checkpoint.
+        var checkpoint = await _browserStore.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(sessionId), cancellationToken);
         var runtimeBundle = await _offlineCacheService.GetRuntimeBundleAsync(sessionId, cancellationToken);
         // An unavailable view is never persisted and cannot authorize a new append.
         ledger ??= new OfflineLedgerEnvelope(sessionId, "unavailable", "unavailable", "unavailable",
@@ -465,15 +471,27 @@ public sealed class PlayTurnCompanionService
         int acceptedEventCount,
         string? deviceId,
         CancellationToken cancellationToken,
-        bool preserveQueue = false)
+        bool preserveQueue = false,
+        PlayReplayAdvanceReceipt? advanceReceipt = null)
     {
-        PlayTurnCompanionContext context = await BuildContextAsync(sessionId, role, deviceId, cancellationToken, preserveQueue);
+        PlayResumeState? replayState = preserveQueue ? await ReadReplayResumeStateAsync(sessionId, cancellationToken) : null;
+        PlayTurnCompanionContext context = await BuildContextAsync(sessionId, role, deviceId, cancellationToken, replayState);
         PlayTurnCompanionProjection projection = PlayTurnCompanionProjector.Project(
             context,
             await GetOrCreateStateAsync(sessionId, role, deviceId, cancellationToken, persist: !preserveQueue));
         var snapshot = role == PlaySurfaceRole.Observer ? null
             : preserveQueue ? await _eventLogStore.ReadQueueSnapshotAsync(sessionId, cancellationToken)
             : await _eventLogStore.GetQueueSnapshotAsync(sessionId, cancellationToken);
+        // Continuation must agree with the evidence used for this response, even if
+        // a checkpoint changed after enqueue completed without changing the ledger.
+        bool canContinue = advanceReceipt is not null
+            && snapshot == advanceReceipt.QueueSnapshot
+            && context.Session == advanceReceipt.ToCursor.Session
+            && replayState?.Ledger.LastKnownSequence == advanceReceipt.ToCursor.AppliedThroughSequence
+            && context.PendingQueueCount == advanceReceipt.QueueSnapshot.PendingEventCount
+            && context.Checkpoint is { } checkpoint
+            && SessionLineage.IsCheckpointAligned(checkpoint, advanceReceipt.ToCursor.Session)
+            && checkpoint.AppliedThroughSequence == advanceReceipt.ToCursor.AppliedThroughSequence;
         return new PlayTurnCompanionQueueStatusResponse(
             accepted,
             stale,
@@ -483,7 +501,8 @@ public sealed class PlayTurnCompanionService
             projection.CurrentSceneSummary,
             projection.Trust,
             projection.Sync,
-            QueueSnapshot: snapshot);
+            QueueSnapshot: snapshot,
+            AdvanceReceipt: canContinue ? advanceReceipt : null);
     }
 
     private static IReadOnlyList<string> NormalizeReplayEvents(

@@ -10,7 +10,8 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
     private const int RuntimeBundleQuota = 8;
     private readonly IBrowserKeyValueStore _browserStore;
     private static readonly SemaphoreSlim RuntimeBundleQuotaLock = new(1, 1);
-    // Share the runtime-bundle session lock with checkpoint reads and writes.
+    // Ledger mutations also use this domain so checkpoint validation and ledger
+    // commit cannot straddle a concurrent checkpoint/scene change.
     private static readonly ConcurrentDictionary<string, SessionLockEntry> RuntimeBundleSessionLocks = new(StringComparer.Ordinal);
     private static readonly object RuntimeBundleSessionLocksGate = new();
 
@@ -174,6 +175,27 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
             () => GetValidatedCheckpointAsync(sessionId, cancellationToken), cancellationToken);
     }
 
+    internal Task<bool> TryAdvanceReplayCheckpointAsync(
+        SyncCheckpoint checkpoint, CancellationToken cancellationToken)
+    {
+        ValidateCheckpoint(checkpoint);
+        return ExecuteSessionLockedAsync(checkpoint.SessionId, async () =>
+        {
+            // Replay already committed its receipt. A later scene change or
+            // removal must survive this delayed follow-up; never repair storage.
+            var previous = await _browserStore.GetAsync<SyncCheckpoint>(
+                PlayBrowserStateKeys.Checkpoint(checkpoint.SessionId), cancellationToken);
+            if (previous is null || previous.AppliedThroughSequence < 0
+                || !SessionLineage.IsCheckpointAligned(previous, new(
+                    checkpoint.SessionId, checkpoint.SceneId, checkpoint.SceneRevision, checkpoint.ProjectionFingerprint))
+                || previous.AppliedThroughSequence > checkpoint.AppliedThroughSequence)
+                return false;
+
+            await _browserStore.SetAsync(PlayBrowserStateKeys.Checkpoint(checkpoint.SessionId), checkpoint, cancellationToken);
+            return true;
+        }, cancellationToken);
+    }
+
     public async Task<PlayCachePressureSnapshot> GetCachePressureAsync(CancellationToken cancellationToken = default)
     {
         var entries = await GetValidatedRuntimeBundleEntriesAsync(cancellationToken);
@@ -312,7 +334,7 @@ public sealed class BrowserSessionOfflineCacheService : IPlayOfflineCacheService
         }
     }
 
-    private async Task<T> ExecuteSessionLockedAsync<T>(
+    internal static async Task<T> ExecuteSessionLockedAsync<T>(
         string sessionId,
         Func<Task<T>> action,
         CancellationToken cancellationToken

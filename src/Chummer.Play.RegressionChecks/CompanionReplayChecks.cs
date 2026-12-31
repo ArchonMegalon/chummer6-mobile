@@ -21,7 +21,12 @@ internal static class CompanionReplayChecks
         await CheckAsync(nameof(MissingOriginCannotInitializeOrRebindAsync), MissingOriginCannotInitializeOrRebindAsync);
         await CheckAsync(nameof(StaleOriginsRetainStoredWorkAsync), StaleOriginsRetainStoredWorkAsync);
         await CheckAsync(nameof(CommitRechecksOriginAsync), CommitRechecksOriginAsync);
+        await CheckAsync(nameof(CheckpointSetterWaitsForReplayCommitAsync), CheckpointSetterWaitsForReplayCommitAsync);
+        await CheckAsync(nameof(DelayedReplayCheckpointPreservesChangesAsync), DelayedReplayCheckpointPreservesChangesAsync);
+        await CheckAsync(nameof(ResponseObservesChangesAfterEnqueueAsync), ResponseObservesChangesAfterEnqueueAsync);
         await CheckAsync(nameof(ExactRetryAfterAdvanceAsync), ExactRetryAfterAdvanceAsync);
+        await CheckAsync(nameof(CommittedContinuationAsync), CommittedContinuationAsync);
+        await CheckAsync(nameof(ContinuationRefusalAsync), ContinuationRefusalAsync);
         await CompanionAcknowledgementChecks.RunAsync();
     }
 
@@ -224,6 +229,156 @@ internal static class CompanionReplayChecks
         }
     }
 
+    private static async Task CheckpointSetterWaitsForReplayCommitAsync(string root)
+    {
+        var origin = await OriginAsync(root);
+        var backing = new FileSystemBrowserKeyValueStore(root);
+        var gated = new PausedReplayCommitStore(backing);
+        var stores = Create(gated);
+        var cache = new BrowserSessionOfflineCacheService(gated);
+        var batch = new PlayReplayBatch("commit-race", [new("commit-event", Text)], origin);
+        var next = new SyncCheckpoint(Session, "next-scene", "next-revision", "next-runtime", 0, DateTimeOffset.UtcNow);
+        var replay = stores.Queue.EnqueueReplayBatchAsync(Session, "Player:owner-a", batch);
+        Task? setter = null;
+        try
+        {
+            await gated.CommitReached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var reads = gated.CheckpointReadCount;
+            using var cancellation = new CancellationTokenSource();
+            var cancelledSetter = cache.SetCheckpointAsync(next, cancellation.Token);
+            Assert(!cancelledSetter.IsCompleted && gated.CheckpointReadCount == reads,
+                "checkpoint setter must wait before reading while replay validates and commits");
+            cancellation.Cancel();
+            await ThrowsAsync<OperationCanceledException>(() => cancelledSetter.WaitAsync(TimeSpan.FromSeconds(10)));
+            setter = cache.SetCheckpointAsync(next);
+            Assert(!setter.IsCompleted && gated.CheckpointReadCount == reads,
+                "cancelling one waiter must preserve serialization for the next setter");
+        }
+        finally
+        {
+            gated.ReleaseCommit.TrySetResult(true);
+            await replay.WaitAsync(TimeSpan.FromSeconds(10));
+            if (setter is not null) await setter.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert(await cache.GetCheckpointAsync(Session) == next,
+            "scene change waiting on replay commit must survive the delayed queue checkpoint write");
+        var ledger = (await stores.Ledger.GetExistingAsync(Session))!;
+        Assert(ledger.SceneId == origin.Session.SceneId && ledger.LastKnownSequence == 1
+            && ledger.PendingEvents.SequenceEqual(new[] { Text }), "serialized replay must commit exactly once");
+        var beforeRetry = await StoredQueueAsync(root);
+        var retry = await stores.Queue.EnqueueReplayBatchAsync(Session, "Player:owner-a", batch);
+        Assert(retry.AdvanceReceipt is null && await StoredQueueAsync(root) == beforeRetry,
+            "exact retry after scene change must remain read-only and cannot authorize continuation");
+    }
+
+    private static async Task DelayedReplayCheckpointPreservesChangesAsync(string root)
+    {
+        foreach (var change in new[] { "scene", "revision", "runtime", "sequence", "removed", "invalid" })
+        {
+            var caseRoot = Path.Combine(root, change);
+            var origin = await OriginAsync(caseRoot);
+            var store = new FileSystemBrowserKeyValueStore(caseRoot);
+            var ledger = new BrowserSessionEventLogStore(store);
+            var cache = new BrowserSessionOfflineCacheService(store);
+            var session = origin.Session;
+            var next = new SyncCheckpoint(Session,
+                change == "scene" ? "next-scene" : session.SceneId,
+                change == "revision" ? "next-revision" : session.SceneRevision,
+                change == "runtime" ? "next-runtime" : session.RuntimeFingerprint,
+                change == "sequence" ? 5 : change == "invalid" ? -1 : 0, DateTimeOffset.UtcNow);
+            SyncCheckpoint? afterChange = null;
+            string? committedLedger = null;
+            var racing = new BeforeReplayAppendStore(ledger, () => Task.CompletedTask, async () =>
+            {
+                // Force the gap after the ledger commit, before the queue's
+                // checkpoint follow-up, without holding the shared session lock.
+                if (change == "removed") await store.RemoveAsync(PlayBrowserStateKeys.Checkpoint(Session));
+                else if (change == "invalid") await store.SetAsync(PlayBrowserStateKeys.Checkpoint(Session), next);
+                else await cache.SetCheckpointAsync(next);
+                afterChange = await store.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(Session));
+                committedLedger = (await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session))).GetRawText();
+            });
+            var queue = new BrowserSessionOfflineQueueService(racing, cache);
+            var result = await queue.EnqueueReplayBatchAsync(Session, "Player:owner-a",
+                new PlayReplayBatch("delayed-checkpoint", [new("delayed-event", Text)], origin));
+            Assert(await store.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(Session)) == afterChange,
+                "delayed replay must preserve checkpoint " + change);
+            Assert(result.AdvanceReceipt is null && result.Ledger.PendingEvents.Count == 1
+                && (await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session))).GetRawText() == committedLedger,
+                "committed identity survives without replay or stale continuation: " + change);
+        }
+    }
+
+    private static async Task ResponseObservesChangesAfterEnqueueAsync(string root)
+    {
+        foreach (var change in new[] { "unchanged", "scene", "revision", "runtime", "session", "sequence",
+            "older", "removed", "invalid", "checkpoint-restored", "ledger-restored", "ledger-sequence-restored" })
+        {
+            var caseRoot = Path.Combine(root, change);
+            var request = Batch(await OriginAsync(caseRoot), "response-race", "response-event");
+            var store = new FileSystemBrowserKeyValueStore(caseRoot);
+            var ledger = new BrowserSessionEventLogStore(store);
+            var cache = new BrowserSessionOfflineCacheService(store);
+            var responseStore = new AfterCheckpointReadStore(store);
+            SyncCheckpoint? expectedCheckpoint = null;
+            string? committedLedger = null;
+            PlayReplayAdvanceReceipt? committedReceipt = null;
+            var queue = new AfterReplayEnqueueQueue(new BrowserSessionOfflineQueueService(ledger, cache), async result =>
+            {
+                // This boundary is after both the ledger commit and the queue's
+                // checkpoint follow-up, when enqueue already has a valid receipt.
+                committedReceipt = result.AdvanceReceipt;
+                Assert(committedReceipt is not null, "enqueue must produce continuation before the response race");
+                var originalLedger = await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session));
+                committedLedger = originalLedger.GetRawText();
+                var checkpoint = result.Checkpoint;
+                var changed = checkpoint with
+                {
+                    SessionId = change == "session" ? "other-session" : checkpoint.SessionId,
+                    SceneId = change is "scene" or "checkpoint-restored" ? "next-scene" : checkpoint.SceneId,
+                    SceneRevision = change == "revision" ? "next-revision" : checkpoint.SceneRevision,
+                    ProjectionFingerprint = change == "runtime" ? "next-runtime" : checkpoint.ProjectionFingerprint,
+                    AppliedThroughSequence = change == "sequence" ? checkpoint.AppliedThroughSequence + 1
+                        : change == "older" ? 0 : change == "invalid" ? -1 : checkpoint.AppliedThroughSequence
+                };
+                if (change == "removed") await store.RemoveAsync(PlayBrowserStateKeys.Checkpoint(Session));
+                else if (change is "session" or "older" or "invalid")
+                    await store.SetAsync(PlayBrowserStateKeys.Checkpoint(Session), changed);
+                else if (change is not "unchanged" and not "ledger-restored" and not "ledger-sequence-restored")
+                    await cache.SetCheckpointAsync(changed);
+                expectedCheckpoint = change == "removed" ? null : changed;
+                if (change == "checkpoint-restored")
+                {
+                    expectedCheckpoint = checkpoint;
+                    responseStore.AfterRead = () => store.SetAsync(PlayBrowserStateKeys.Checkpoint(Session), checkpoint);
+                }
+                if (change is "ledger-restored" or "ledger-sequence-restored")
+                {
+                    await ledger.AppendPendingEventsAsync(Session,
+                        change == "ledger-restored" ? "next-scene" : checkpoint.SceneId, checkpoint.SceneRevision,
+                        checkpoint.ProjectionFingerprint, [Text],
+                        checkpoint.AppliedThroughSequence + (change == "ledger-sequence-restored" ? 1 : 0));
+                    responseStore.AfterRead = () => store.SetAsync(PlayBrowserStateKeys.Ledger(Session), originalLedger);
+                }
+            });
+            var service = new PlayTurnCompanionService(responseStore, ledger,
+                new BrowserSessionOfflineCacheService(responseStore), queue);
+            var response = await service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, request, "owner-a");
+            AssertAck(response, request);
+            Assert(response.AcceptedEventCount == 1 && response.PendingQueueCount == 1,
+                "the confirmed original event must remain acknowledged: " + change);
+            Assert(response.QueueSnapshot == committedReceipt!.QueueSnapshot,
+                "the response race must leave the final ledger snapshot unchanged: " + change);
+            Assert(change == "unchanged" ? response.AdvanceReceipt == committedReceipt : response.AdvanceReceipt is null,
+                "continuation must agree with the state observed for the response: " + change);
+            Assert((await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session))).GetRawText() == committedLedger
+                && await store.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(Session)) == expectedCheckpoint
+                && responseStore.WriteCount == 0,
+                "response construction must preserve stored work without silent writes: " + change);
+        }
+    }
+
     private static async Task ExactRetryAfterAdvanceAsync(string root)
     {
         var request = Batch(await OriginAsync(root), "original", "first-event", "second-event");
@@ -274,6 +429,85 @@ internal static class CompanionReplayChecks
         Assert(await StoredQueueAsync(root) == afterObservation, "altered identity and mixed origins must not mutate receipts");
     }
 
+    private static async Task CommittedContinuationAsync(string root)
+    {
+        var origin = await OriginAsync(root);
+        var first = Batch(origin, "first-hundred", Enumerable.Range(0, 100).Select(i => "event-" + i).ToArray());
+        var accepted = await Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, first, "owner-a");
+        AssertAck(accepted, first);
+        var receipt = accepted.AdvanceReceipt ?? throw new InvalidOperationException("Missing committed advance");
+        Assert(receipt.WriterScope == "Player:owner-a" && receipt.FromCursor == origin
+            && receipt.ToCursor.AppliedThroughSequence == 100 && receipt.QueueSnapshot == accepted.QueueSnapshot,
+            "receipt must bind exact writer, original cursor, advance and timeline");
+        var restarted = await Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, first, "owner-a");
+        Assert(JsonSerializer.Serialize(restarted.AdvanceReceipt) == JsonSerializer.Serialize(receipt),
+            "duplicate acknowledgement must return the original durable advance after restart");
+        var continuation = new PlayReplayContinuation(first.BatchId!, receipt.QueueSnapshot.Token);
+        var second = Batch(receipt.ToCursor, "remaining", "event-100", "event-101") with { Continuation = continuation };
+        var continued = await Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, second, "owner-a");
+        AssertAck(continued, second);
+        Assert(continued.PendingQueueCount == 102 && continued.AdvanceReceipt?.ToCursor.AppliedThroughSequence == 102,
+            "more than 100 offline edits must continue from their exact predecessor receipt");
+        var before = await StoredQueueAsync(root);
+        AssertAck(await Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, second, "owner-a"), second);
+        Assert(await StoredQueueAsync(root) == before, "duplicate continuation must not rewrite ledger or checkpoint");
+        var old = await Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, first, "owner-a");
+        AssertAck(old, first);
+        Assert(old.AdvanceReceipt is null, "stale original acknowledgement settles identity without authorizing another advance");
+        await ThrowsAsync<ArgumentException>(() => Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player,
+            second with { Continuation = null }, "owner-a"));
+        await ThrowsAsync<ArgumentException>(() => Create(root).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player,
+            second with { Continuation = continuation with { SnapshotToken = Guid.NewGuid().ToString("N") } }, "owner-a"));
+        Assert(await StoredQueueAsync(root) == before, "uncertain continuation keys cannot be stripped or replaced");
+    }
+
+    private static async Task ContinuationRefusalAsync(string root)
+    {
+        foreach (var change in new[] { "timeline", "acknowledgement", "checkpoint", "device", "writer", "session",
+            "scene", "revision", "runtime", "sequence", "receipt", "token" })
+        {
+            var caseRoot = Path.Combine(root, change);
+            var stores = Create(caseRoot);
+            var first = Batch(await OriginAsync(caseRoot), "accepted", "accepted-event");
+            var accepted = await stores.Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, first, "owner-a");
+            var receipt = accepted.AdvanceReceipt ?? throw new InvalidOperationException("Missing committed advance");
+            var origin = receipt.ToCursor;
+            var session = origin.Session;
+            if (change == "timeline")
+                await stores.Ledger.AppendPendingEventsAsync(Session, session.SceneId, session.SceneRevision,
+                    session.RuntimeFingerprint, ["same-sequence-other-writer"], origin.AppliedThroughSequence);
+            if (change == "acknowledgement")
+                await stores.Service.AcknowledgePendingQueueAsync(Session, PlaySurfaceRole.Player, "owner-a",
+                    request: new(accepted.QueueSnapshot));
+            if (change == "checkpoint")
+                await new BrowserSessionOfflineCacheService(new FileSystemBrowserKeyValueStore(caseRoot)).SetCheckpointAsync(
+                    new SyncCheckpoint(Session, session.SceneId, session.SceneRevision, session.RuntimeFingerprint, 2, DateTimeOffset.UtcNow));
+            var continuation = new PlayReplayContinuation(change == "receipt" ? "unknown" : first.BatchId!,
+                change == "token" ? Guid.NewGuid().ToString("N") : receipt.QueueSnapshot.Token);
+            if (change is "session" or "scene" or "revision" or "runtime")
+                origin = new EngineSessionCursor(new EngineSessionEnvelope(change == "session" ? "foreign" : Session,
+                    change == "scene" ? "foreign-scene" : session.SceneId,
+                    change == "revision" ? "foreign-revision" : session.SceneRevision,
+                    change == "runtime" ? "foreign-runtime" : session.RuntimeFingerprint), origin.AppliedThroughSequence);
+            if (change == "sequence") origin = new EngineSessionCursor(session, 2);
+            var request = Batch(origin, "unsent", "unsent-event") with { Continuation = continuation };
+            var before = await StoredQueueAsync(caseRoot);
+            var refused = await stores.Service.ReplayClientQueueAsync(Session,
+                change == "writer" ? PlaySurfaceRole.GameMaster : PlaySurfaceRole.Player,
+                request, change == "device" ? "owner-b" : "owner-a");
+            AssertRejected(refused);
+            Assert(refused.AdvanceReceipt is null && await StoredQueueAsync(caseRoot) == before,
+                "refused continuation must preserve all stored work: " + change);
+            if (change is "timeline" or "acknowledgement" or "checkpoint")
+            {
+                var duplicate = await Create(caseRoot).Service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, first, "owner-a");
+                AssertAck(duplicate, first);
+                Assert(duplicate.AdvanceReceipt is null, "stale receipt must not authorize remaining work: " + change);
+                Assert(await StoredQueueAsync(caseRoot) == before, "stale exact retry must remain read-only");
+            }
+        }
+    }
+
     private static void AssertRejected(PlayTurnCompanionQueueStatusResponse response)
         => Assert(!response.Accepted && response.Stale && !response.RetrySafe
             && response.AcceptedEventCount == 0 && response.AcknowledgedEventIds is null && response.AcknowledgedBatchId is null,
@@ -286,14 +520,63 @@ internal static class CompanionReplayChecks
             (await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Checkpoint(Session))).GetRawText());
     }
 
-    private sealed class BeforeReplayAppendStore(IPlayEventLogStore inner, Func<Task> beforeAppend) : IPlayEventLogStore
+    private sealed class AfterReplayEnqueueQueue(
+        IPlayOfflineQueueService inner, Func<OfflineQueueEnqueueResult, Task> afterEnqueue) : IPlayOfflineQueueService
+    {
+        public async Task<OfflineQueueEnqueueResult> EnqueueReplayBatchAsync(string sessionId, string scope,
+            PlayReplayBatch batch, CancellationToken cancellationToken = default)
+        {
+            var result = await inner.EnqueueReplayBatchAsync(sessionId, scope, batch, cancellationToken);
+            await afterEnqueue(result);
+            return result;
+        }
+        public Task<OfflineQueueEnqueueResult> EnqueueAsync(EngineSessionCursor cursor, string queuedEvent,
+            CancellationToken cancellationToken = default) => inner.EnqueueAsync(cursor, queuedEvent, cancellationToken);
+        public Task<OfflineQueueSyncResult> SyncReplayAsync(PlaySyncRequest request,
+            CancellationToken cancellationToken = default) => inner.SyncReplayAsync(request, cancellationToken);
+    }
+
+    private sealed class AfterCheckpointReadStore(IBrowserKeyValueStore inner) : IBrowserKeyValueStore
+    {
+        public Func<Task>? AfterRead { get; set; }
+        public int WriteCount { get; private set; }
+        public async Task<T?> GetAsync<T>(string key, CancellationToken cancellationToken = default)
+        {
+            var value = await inner.GetAsync<T>(key, cancellationToken);
+            if (key == PlayBrowserStateKeys.Checkpoint(Session) && AfterRead is { } afterRead)
+            {
+                AfterRead = null;
+                // Restore storage after capturing the projection's evidence. A
+                // second late read must not revive continuation for this response.
+                await afterRead();
+            }
+            return value;
+        }
+        public Task SetAsync<T>(string key, T value, CancellationToken cancellationToken = default)
+        {
+            WriteCount++;
+            return inner.SetAsync(key, value, cancellationToken);
+        }
+        public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
+        {
+            WriteCount++;
+            return inner.RemoveAsync(key, cancellationToken);
+        }
+        public Task<IReadOnlyList<string>> ListKeysAsync(string prefix, CancellationToken cancellationToken = default)
+            => inner.ListKeysAsync(prefix, cancellationToken);
+    }
+
+    private sealed class BeforeReplayAppendStore(
+        IPlayEventLogStore inner, Func<Task> beforeAppend, Func<Task>? afterAppend = null) : IPlayEventLogStore
     {
         public async Task<PlayReplayAppendResult> AppendReplayBatchWithOutcomeAsync(string sessionId, string sceneId, string sceneRevision,
             string runtimeFingerprint, string scope, PlayReplayBatch batch, long appliedThroughSequence, CancellationToken cancellationToken = default)
         {
             await beforeAppend();
-            return await inner.AppendReplayBatchWithOutcomeAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint,
+            var result = await inner.AppendReplayBatchWithOutcomeAsync(sessionId, sceneId, sceneRevision, runtimeFingerprint,
                 scope, batch, appliedThroughSequence, cancellationToken);
+            if (afterAppend is not null) await afterAppend();
+            return result;
         }
         public Task<OfflineLedgerEnvelope?> GetExistingAsync(string sessionId, CancellationToken cancellationToken = default)
             => inner.GetExistingAsync(sessionId, cancellationToken);
@@ -352,6 +635,33 @@ internal static class CompanionReplayChecks
         string root = Path.Combine(Path.GetTempPath(), "chummer-replay-checks", Guid.NewGuid().ToString("N"));
         try { await check(root); Console.WriteLine($"PASS {name}"); }
         finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
+
+    private sealed class PausedReplayCommitStore(IBrowserKeyValueStore inner) : IBrowserKeyValueStore
+    {
+        private int _pauseNextCommit = 1;
+        private int _checkpointReadCount;
+        public int CheckpointReadCount => Volatile.Read(ref _checkpointReadCount);
+        public TaskCompletionSource<bool> CommitReached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> ReleaseCommit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<T?> GetAsync<T>(string key, CancellationToken cancellationToken = default)
+        {
+            if (key == PlayBrowserStateKeys.Checkpoint(Session)) Interlocked.Increment(ref _checkpointReadCount);
+            return inner.GetAsync<T>(key, cancellationToken);
+        }
+        public async Task SetAsync<T>(string key, T value, CancellationToken cancellationToken = default)
+        {
+            if (key == PlayBrowserStateKeys.Ledger(Session) && Interlocked.Exchange(ref _pauseNextCommit, 0) == 1)
+            {
+                CommitReached.TrySetResult(true);
+                await ReleaseCommit.Task.WaitAsync(cancellationToken);
+            }
+            await inner.SetAsync(key, value, cancellationToken);
+        }
+        public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
+            => inner.RemoveAsync(key, cancellationToken);
+        public Task<IReadOnlyList<string>> ListKeysAsync(string prefix, CancellationToken cancellationToken = default)
+            => inner.ListKeysAsync(prefix, cancellationToken);
     }
 
     private sealed class FailCheckpointStore(IBrowserKeyValueStore inner) : IBrowserKeyValueStore

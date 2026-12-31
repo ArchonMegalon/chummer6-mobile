@@ -1,5 +1,58 @@
 # Private companion replay identities
 
+## 31 December continuation and initial-input repair
+
+An accepted identified POST may also return `advanceReceipt`: the committed
+batch ID, writer scope (`Player:<device>` or `GameMaster:<device>`), exact
+`fromCursor` and `toCursor`, and the committed `queueSnapshot`. This evidence
+is stored with the batch in the same atomic ledger value. The sequence delta
+must equal the complete submitted batch length. A count, a later observation,
+or a successful identity acknowledgement alone cannot authorize continuation.
+
+After **full** acknowledgement, the browser may carry matching **unsent** edits
+to that cursor. Their event IDs, text, and captured `originCursor` remain intact;
+`replayCursor`, `continuation`, and retained advance receipts record the explicit
+transition. Only the same session, scene, revision, runtime fingerprint, device,
+writer, prior cursor, and continuation can participate. Other origins stay in
+the tab for review. Batches remain bounded to 100, allowing 205 edits to replay
+as 100, 100, and 5, and allowing an edit made during a pending POST to follow it.
+
+The next POST includes `continuation: { batchId, snapshotToken }` referencing
+the prior server receipt, together with the effective `originCursor`. Under the
+ledger lock, the server verifies the reference in the same writer scope, its
+exact committed destination, and the current opaque timeline token. A legacy
+append at the same sequence, queue acknowledgement, checkpoint advance, lineage
+change, different device/writer, or stale receipt cannot authorize that POST.
+The pending batch freezes this reference too: a lost response retries the same
+batch ID, ordered event IDs, text, origin, and continuation. It never falls back
+to a fresh batch or drops the reference after refusal.
+
+Exact duplicate acknowledgements still settle already committed identities.
+They return continuation evidence only while the original receipt's timeline
+is current. Receipt-free old server records remain retryable without gaining
+invented continuation authority. Partial acknowledgement cannot advance unsent
+work. Browser checks also reject a receipt whose snapshot differs from its
+response or from an intervening local observation.
+
+Mutation taps before a complete initial observation leave counters, selections,
+history, and the queue unchanged and ask the player to refresh trust. Previously
+retained unbound or identityless entries remain available for reconciliation but
+do not block a separate valid batch. The sync surface includes an expandable
+**Review retained local edits** panel with copyable IDs, text, captured/effective
+cursors, and continuation references. Keep the tab open and reconcile refused
+entries with the owner; refresh never stamps unknown origins or silently rebases
+them. This is memory-only recovery, with no browser persistence or automatic
+resubmission under replacement identities.
+
+Maintained checks cover 205 edits, a second edit during POST, early taps, retained
+unbound inputs, exact duplicate retries, partial and malformed receipts, lineage,
+writer and timeline refusal. `CompanionReplayChecks` additionally covers durable
+restart, more than 100 server events, altered continuation keys, same-sequence
+writers, acknowledgement and checkpoint changes. Node checks run locally;
+compiled checks and browser/server integration remain the controller's checks.
+
+## Base identified replay contract
+
 The identified replay route accepts `batchId`, `identifiedEvents` (`eventId`,
 `text`), and `originCursor` from the existing continuity `projection.cursor`.
 IDs are generated once using
@@ -62,13 +115,13 @@ package contract or event grammar:
 
 The browser must copy the trusted cursor **when each edit is made**, then retain
 that copy with its identity. Refresh, reconnect, status observation, and retry
-must never replace it. A submitted batch has one origin: only edits with the
+must never replace it. The receipt-backed effective cursor described above is
+separate from that original evidence. A submitted batch has one origin: only edits with the
 same session, scene, revision, runtime fingerprint, and observed sequence may
 share it. Unknown legacy origins require owner review; refresh cannot stamp
 them retroactively. Copy the cursor only, never the containing continuity
-payload, continuity token, grant, cookie, or credential. This managed change
-does not implement browser capture or grouping; that worker must integrate this
-wire contract and validate the memory-only lifecycle independently.
+payload, continuity token, grant, cookie, or credential. Browser capture and
+grouping use allowlisted cursor fields and retain the memory-only lifecycle.
 
 For a new identified batch the server checks all four lineage fields and exact
 observed sequence against the stored ledger and checkpoint high-water mark

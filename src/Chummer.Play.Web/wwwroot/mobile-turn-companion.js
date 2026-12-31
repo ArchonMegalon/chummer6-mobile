@@ -608,6 +608,7 @@
     if (client) {
       client.localReplayQueue = [];
       client.pendingReplayBatch = null;
+      client.replayAdvance = null;
       client.queueSnapshot = null;
       client.pendingQueueAcknowledgement = null;
       if (client.pendingContinuityClaim) client.networkBusy = false;
@@ -851,6 +852,7 @@
     if (!client.projection.canMutate || !metricId || !delta) {
       return;
     }
+    if (!requireReplayOrigin(client)) return;
 
     var projection = client.projection;
     if (metricId.indexOf("inventory:") === 0) {
@@ -899,6 +901,7 @@
     if (!client.projection.canMutate || !actionId) {
       return;
     }
+    if (!requireReplayOrigin(client)) return;
 
     var actions = client.projection.act.actions || [];
     for (var index = 0; index < actions.length; index += 1) {
@@ -915,6 +918,7 @@
     if (!client.projection.canMutate || !modifierId) {
       return;
     }
+    if (!requireReplayOrigin(client)) return;
 
     var options = client.projection.adjust.options || [];
     for (var index = 0; index < options.length; index += 1) {
@@ -940,6 +944,7 @@
     if (!client.projection.canMutate || !anchorId) {
       return;
     }
+    if (!requireReplayOrigin(client)) return;
 
     var anchors = client.projection.runsite.anchors || [];
     for (var index = 0; index < anchors.length; index += 1) {
@@ -957,6 +962,7 @@
     if (!client.projection.canMutate) {
       return;
     }
+    if (!requireReplayOrigin(client)) return;
 
     var projection = client.projection;
     var action = selectedAction(projection);
@@ -1217,6 +1223,36 @@
     setButtonText("turn-ack-server-button", needsQueueSnapshot ? "Refresh queue status" : "Confirm server sync");
     setButtonDisabled("turn-ack-server-button", client.networkBusy || !projection.canMutate
       || (!needsQueueSnapshot && (projection.pendingQueueCount || 0) === 0) || !navigator.onLine);
+    renderReplayReview(client);
+  }
+
+  function renderReplayReview(client) {
+    var anchor = document.getElementById("turn-local-queue-count");
+    if (!anchor || !anchor.parentNode || typeof document.createElement !== "function") return;
+    var details = document.getElementById("turn-local-replay-review");
+    if (!details) {
+      details = document.createElement("details");
+      details.id = "turn-local-replay-review";
+      details.appendChild(document.createElement("summary"));
+      details.appendChild(document.createElement("pre"));
+      details.lastChild.style.whiteSpace = "pre-wrap";
+      details.lastChild.style.overflowWrap = "anywhere";
+      anchor.parentNode.appendChild(details);
+    }
+    details.hidden = client.localReplayQueue.length === 0;
+    details.firstChild.textContent = "Review retained local edits (" + client.localReplayQueue.length + ")";
+    details.lastChild.textContent = "Keep this tab open. Copy these receipts for owner reconciliation if replay is refused. "
+      + "Refresh cannot bind unknown origins. An uncertain batch must retry with its existing IDs.\n"
+      + JSON.stringify({ pendingBatchId: client.pendingReplayBatch && client.pendingReplayBatch.batchId,
+        edits: client.localReplayQueue.map(function (item) {
+          return typeof item === "string" ? { text: item, review: "Legacy identity unavailable" }
+            : { eventId: item && item.eventId, text: item && item.text,
+              originCursor: snapshotReplayCursor(item && item.originCursor),
+              replayCursor: snapshotReplayCursor(replayEventCursor(item)),
+              continuation: snapshotReplayContinuation(item && item.continuation),
+              review: item && sameReplayCursor(replayEventCursor(item), captureReplayCursor(client))
+                && sameReplayOwner(item.replayOwner, client) ? "Bound to current replay cursor" : "Owner review required" };
+        }) }, null, 2);
   }
 
   function updateRoleLinks(client) {
@@ -1304,6 +1340,7 @@
     if (!client.projection.canMutate || !actionId) {
       return;
     }
+    if (!requireReplayOrigin(client)) return;
 
     var quickActionHistory = appendHistory(
       client.projection,
@@ -1340,7 +1377,7 @@
 
     // A pre-upgrade text receipt may already have been submitted. Giving it a new
     // identity would silently make an uncertain action replayable a second time.
-    if (client.localReplayQueue.some(function (item) {
+    if (client.localReplayQueue.every(function (item) {
       return !item || typeof item.eventId !== "string" || !item.eventId || typeof item.text !== "string";
     })) {
       client.statusMessage = "Legacy receipts have no reliable replay identity. Reconcile them with the owner before replaying; they remain in this open tab.";
@@ -1348,21 +1385,26 @@
       return;
     }
     var currentCursor = captureReplayCursor(client);
-    var originCursor = snapshotReplayCursor(client.localReplayQueue[0].originCursor);
-    var owner = client.localReplayQueue[0].replayOwner;
-    if (!currentCursor || client.localReplayQueue.some(function (item) {
-      return !snapshotReplayCursor(item.originCursor) || !validReplayOwner(item.replayOwner);
-    })) {
+    var eligible = client.localReplayQueue.filter(function (item) {
+      return item && typeof item.eventId === "string" && item.eventId.trim()
+        && typeof item.text === "string" && snapshotReplayCursor(replayEventCursor(item)) && validReplayOwner(item.replayOwner);
+    });
+    if (!currentCursor || !eligible.length) {
       client.statusMessage = "Replay origin is unknown. Reconcile these edits with the owner; they remain queued for review.";
       render(client);
       return;
     }
     if (!client.pendingReplayBatch) {
-      if (!sameReplayCursor(originCursor, currentCursor) || !sameReplayOwner(owner, client)) {
+      var first = eligible.find(function (item) {
+        return sameReplayCursor(replayEventCursor(item), currentCursor) && sameReplayOwner(item.replayOwner, client);
+      });
+      if (!first) {
         client.statusMessage = "Replay origin changed. Original edits remain queued for review.";
         render(client);
         return;
       }
+      var originCursor = snapshotReplayCursor(replayEventCursor(first));
+      var owner = first.replayOwner;
       var batchId = makeReplayIdentity();
       if (!batchId) {
         client.statusMessage = "Secure replay identities are unavailable. Keep this tab open and reconnect through a secure owner route.";
@@ -1370,13 +1412,17 @@
         return;
       }
       var batchEvents = [];
-      for (var item of client.localReplayQueue.slice(0, 100)) {
-        if (!sameReplayCursor(originCursor, item.originCursor) || !sameReplayOwner(owner, item.replayOwner)) break;
+      for (var item of eligible) {
+        if (!sameReplayCursor(originCursor, replayEventCursor(item)) || !sameReplayOwner(owner, item.replayOwner)
+            || !sameReplayContinuation(first.continuation, item.continuation)) continue;
         batchEvents.push(Object.freeze({ eventId: item.eventId, text: item.text }));
+        if (batchEvents.length === 100) break;
       }
       client.pendingReplayBatch = Object.freeze({
         batchId: batchId,
         originCursor: originCursor,
+        continuation: snapshotReplayContinuation(first.continuation),
+        queueSnapshotToken: client.queueSnapshot && client.queueSnapshot.token,
         replayOwner: Object.freeze({ sessionId: owner.sessionId, deviceId: owner.deviceId, roleName: owner.roleName }),
         identifiedEvents: Object.freeze(batchEvents)
       });
@@ -1394,6 +1440,8 @@
     submitted = Object.freeze({
       batchId: submitted.batchId,
       originCursor: snapshotReplayCursor(submitted.originCursor),
+      continuation: snapshotReplayContinuation(submitted.continuation),
+      queueSnapshotToken: submitted.queueSnapshotToken,
       replayOwner: Object.freeze({ sessionId: submitted.replayOwner.sessionId,
         deviceId: submitted.replayOwner.deviceId, roleName: submitted.replayOwner.roleName }),
       identifiedEvents: Object.freeze(submitted.identifiedEvents.map(function (item) {
@@ -1403,11 +1451,13 @@
     client.pendingReplayBatch = submitted;
     // Only the identified replay contract crosses the wire, including for a
     // restored batch. Never serialize continuity claims, tokens or extra fields.
-    var requestBody = JSON.stringify({
+    var request = {
       batchId: submitted.batchId,
       identifiedEvents: submitted.identifiedEvents.map(function (item) { return { eventId: item.eventId, text: item.text }; }),
       originCursor: snapshotReplayCursor(submitted.originCursor)
-    });
+    };
+    if (submitted.continuation) request.continuation = submitted.continuation;
+    var requestBody = JSON.stringify(request);
     client.networkBusy = true;
     client.statusMessage = "Replaying local receipts into the server queue.";
     render(client);
@@ -1443,13 +1493,14 @@
       }
       var acknowledgedIds = new Set(acknowledged);
       client.localReplayQueue = client.localReplayQueue.filter(function (item) {
-        return !acknowledgedIds.has(item.eventId);
+        return !item || !acknowledgedIds.has(item.eventId);
       });
       (client.projection.history.entries || []).forEach(function (entry) {
         if (acknowledgedIds.has(entry.eventId)) entry.queued = false;
       });
       if (acknowledgedIds.size === submittedIds.size) {
         client.pendingReplayBatch = null;
+        advanceUnsentReplay(client, submitted, payload);
       }
       // The server has durably committed the ledger and identities before this
       // reply. Settle open-tab state before any separate observation can fail.
@@ -2329,6 +2380,10 @@
 
     var event = Object.freeze({ eventId: makeReplayIdentity(), text: replayEvent,
       originCursor: captureReplayCursor(client),
+      continuation: client.replayAdvance && sameReplayOwner(client.replayAdvance.replayOwner, client)
+        && (!client.queueSnapshot || client.queueSnapshot.token === client.replayAdvance.queueSnapshot.token)
+        && sameReplayCursor(captureReplayCursor(client), client.replayAdvance.toCursor)
+        ? snapshotReplayContinuation({ batchId: client.replayAdvance.batchId, snapshotToken: client.replayAdvance.queueSnapshot.token }) : null,
       replayOwner: Object.freeze({ sessionId: client.sessionId, deviceId: client.deviceId, roleName: client.roleName }) });
     client.localReplayQueue.push(event);
     if (historyEntry) {
@@ -2337,6 +2392,86 @@
     }
     persistClientState(client);
     return event;
+  }
+
+  function requireReplayOrigin(client) {
+    if (captureReplayCursor(client) && validReplayOwner(client)
+        && window.crypto && typeof window.crypto.getRandomValues === "function") return true;
+    client.statusMessage = "Wait for initial session observation before editing. Refresh trust when connected; this tap made no local change.";
+    render(client);
+    return false;
+  }
+
+  function replayEventCursor(event) {
+    return event && (event.replayCursor
+      ? snapshotReplayContinuation(event.continuation) && event.replayCursor : event.originCursor);
+  }
+
+  function snapshotReplayContinuation(value) {
+    return value && typeof value.batchId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(value.batchId)
+      && typeof value.snapshotToken === "string" && /^[a-f0-9]{32}$/.test(value.snapshotToken)
+      ? Object.freeze({ batchId: value.batchId, snapshotToken: value.snapshotToken }) : null;
+  }
+
+  function sameReplayContinuation(left, right) {
+    return !left && !right || !!left && !!right && left.batchId === right.batchId && left.snapshotToken === right.snapshotToken;
+  }
+
+  function advanceUnsentReplay(client, submitted, payload) {
+    var receipt = payload.advanceReceipt;
+    var from = snapshotReplayCursor(receipt && receipt.fromCursor);
+    var to = snapshotReplayCursor(receipt && receipt.toCursor);
+    var snapshot = receipt && receipt.queueSnapshot;
+    var current = captureReplayCursor(client);
+    var role = String(submitted.replayOwner.roleName).toLowerCase();
+    var writer = (role === "player" ? "Player" : role === "gm" || role === "gamemaster" ? "GameMaster" : "Observer")
+      + ":" + submitted.replayOwner.deviceId.trim();
+    // Identity settlement and permission to continue are different. Missing,
+    // partial, stale or foreign evidence never changes an unsent edit's binding.
+    if (!receipt || receipt.batchId !== submitted.batchId || receipt.writerScope !== writer
+        || !sameReplayCursor(from, submitted.originCursor) || !to || !sameContinuityLineage(from.session, to.session)
+        || to.appliedThroughSequence - from.appliedThroughSequence !== submitted.identifiedEvents.length
+        || !snapshot || typeof snapshot.token !== "string" || !/^[a-f0-9]{32}$/.test(snapshot.token)
+        || snapshot.lastKnownSequence !== to.appliedThroughSequence
+        || !Number.isSafeInteger(snapshot.pendingEventCount) || snapshot.pendingEventCount < submitted.identifiedEvents.length
+        || !payload.queueSnapshot || payload.queueSnapshot.token !== snapshot.token
+        || payload.queueSnapshot.lastKnownSequence !== snapshot.lastKnownSequence
+        || payload.queueSnapshot.pendingEventCount !== snapshot.pendingEventCount
+        || (!sameReplayCursor(current, from) && !sameReplayCursor(current, to))
+        || (client.queueSnapshot && client.queueSnapshot.token !== submitted.queueSnapshotToken
+            && client.queueSnapshot.token !== snapshot.token)) return;
+    var proof = Object.freeze({ batchId: receipt.batchId, writerScope: receipt.writerScope,
+      fromCursor: from, toCursor: to, replayOwner: submitted.replayOwner,
+      observedCursor: snapshotReplayCursor(client.continuityPayload && client.continuityPayload.projection
+        && client.continuityPayload.projection.cursor),
+      queueSnapshot: Object.freeze({ token: snapshot.token, lastKnownSequence: snapshot.lastKnownSequence,
+        pendingEventCount: snapshot.pendingEventCount }) });
+    var continuation = snapshotReplayContinuation({ batchId: proof.batchId, snapshotToken: snapshot.token });
+    var submittedIds = new Set(submitted.identifiedEvents.map(function (item) { return item.eventId; }));
+    client.localReplayQueue = client.localReplayQueue.map(function (item) {
+      if (!item || typeof item.eventId !== "string" || !item.eventId.trim() || typeof item.text !== "string"
+          || submittedIds.has(item.eventId) || !sameReplayOwner(item.replayOwner, submitted.replayOwner)) return item;
+      var untouched = !item.continuation && !item.replayCursor;
+      var prior = client.replayAdvance;
+      // When the fresh edit was submitted first, retain only the continuation
+      // proved by this writer's preceding receipt and the submitted snapshot.
+      var provenContinuation = prior && prior.writerScope === writer
+        && sameReplayOwner(prior.replayOwner, submitted.replayOwner)
+        && sameReplayCursor(prior.toCursor, from)
+        && prior.queueSnapshot && prior.queueSnapshot.token === submitted.queueSnapshotToken
+        && sameReplayContinuation(item.continuation,
+          { batchId: prior.batchId, snapshotToken: prior.queueSnapshot.token });
+      var atFrom = sameReplayCursor(replayEventCursor(item), from)
+        && (sameReplayContinuation(item.continuation, submitted.continuation) || untouched || provenContinuation);
+      // Refresh can expose the committed destination before its receipt arrives.
+      // Such an untouched edit needs the proven continuation, not another advance.
+      var atObservedTo = untouched && sameReplayCursor(item.originCursor, to) && sameReplayCursor(current, to);
+      if (!atFrom && !atObservedTo) return item;
+      // Preserve captured origin, text and event identity as review evidence.
+      return Object.freeze(Object.assign({}, item, { replayCursor: to, continuation: continuation,
+        advanceReceipts: Object.freeze((item.advanceReceipts || []).concat([proof])) }));
+    });
+    client.replayAdvance = proof;
   }
 
   function snapshotReplayCursor(cursor) {
@@ -2353,8 +2488,14 @@
   function captureReplayCursor(client) {
     var payload = client.continuityPayload;
     var cursor = snapshotReplayCursor(payload && payload.projection && payload.projection.cursor);
-    return cursor && cursor.session.sessionId === client.sessionId
-      && (!payload.sessionId || payload.sessionId === client.sessionId) ? cursor : null;
+    if (!cursor || cursor.session.sessionId !== client.sessionId
+        || payload.sessionId && payload.sessionId !== client.sessionId) return null;
+    var advance = client.replayAdvance;
+    return advance && sameReplayOwner(advance.replayOwner, client)
+      && (sameReplayCursor(cursor, advance.observedCursor) || sameReplayCursor(cursor, advance.fromCursor)
+        || sameReplayCursor(cursor, advance.toCursor))
+      && (!client.queueSnapshot || client.queueSnapshot.token === advance.queueSnapshot.token)
+      ? advance.toCursor : cursor;
   }
 
   function validReplayOwner(owner) {
@@ -2381,6 +2522,7 @@
         || current.appliedThroughSequence < origin.appliedThroughSequence
         || typeof batch.batchId !== "string" || !batch.batchId.trim()
         || !Array.isArray(batch.identifiedEvents) || !batch.identifiedEvents.length || batch.identifiedEvents.length > 100) return false;
+    if (batch.continuation && !snapshotReplayContinuation(batch.continuation)) return false;
     var submitted = new Map();
     for (var item of batch.identifiedEvents) {
       if (!item || typeof item.eventId !== "string" || !item.eventId.trim() || typeof item.text !== "string"
@@ -2390,11 +2532,13 @@
     var queuedIds = new Set();
     var found = false;
     for (var queued of client.localReplayQueue) {
-      if (!queued || queuedIds.has(queued.eventId)) return false;
+      if (!queued || typeof queued !== "object" || typeof queued.eventId !== "string" || !queued.eventId.trim()) continue;
+      if (queuedIds.has(queued.eventId)) return false;
       queuedIds.add(queued.eventId);
       var identified = submitted.get(queued.eventId);
       if (!identified) continue;
-      if (identified.text !== queued.text || !sameReplayCursor(origin, queued.originCursor)
+      if (identified.text !== queued.text || !sameReplayCursor(origin, replayEventCursor(queued))
+          || !sameReplayContinuation(batch.continuation, queued.continuation)
           || !sameReplayOwner(batch.replayOwner, queued.replayOwner)) return false;
       found = true;
     }
