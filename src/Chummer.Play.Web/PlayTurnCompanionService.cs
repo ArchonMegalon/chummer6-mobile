@@ -410,17 +410,26 @@ public sealed class PlayTurnCompanionService
         );
     }
 
-    private async Task<PlayResumeState> ReadReplayResumeStateAsync(string sessionId, CancellationToken cancellationToken)
+    private async Task<(PlayResumeState State, PlayQueueSnapshot? Snapshot)> ReadReplayResumeStateAsync(
+        string sessionId, CancellationToken cancellationToken)
     {
-        var ledger = await _eventLogStore.GetExistingAsync(sessionId, cancellationToken);
+        OfflineLedgerEnvelope? ledger;
+        PlayQueueSnapshot? snapshot;
+        if (_eventLogStore is BrowserSessionEventLogStore browserLedger)
+            (ledger, snapshot) = await browserLedger.ReadReplayViewAsync(sessionId, cancellationToken);
+        else
+        {
+            ledger = await _eventLogStore.GetExistingAsync(sessionId, cancellationToken);
+            snapshot = await _eventLogStore.ReadQueueSnapshotAsync(sessionId, cancellationToken);
+        }
         // Replay response reads must not prune a missing or invalid checkpoint.
         var checkpoint = await _browserStore.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(sessionId), cancellationToken);
         var runtimeBundle = await _offlineCacheService.GetRuntimeBundleAsync(sessionId, cancellationToken);
         // An unavailable view is never persisted and cannot authorize a new append.
         ledger ??= new OfflineLedgerEnvelope(sessionId, "unavailable", "unavailable", "unavailable",
             Array.Empty<string>(), 0, DateTimeOffset.UtcNow, null, 0);
-        return new PlayResumeState(new EngineSessionEnvelope(ledger.SessionId, ledger.SceneId,
-            ledger.SceneRevision, ledger.RuntimeFingerprint), ledger, checkpoint, runtimeBundle);
+        return (new PlayResumeState(new EngineSessionEnvelope(ledger.SessionId, ledger.SceneId,
+            ledger.SceneRevision, ledger.RuntimeFingerprint), ledger, checkpoint, runtimeBundle), snapshot);
     }
 
     private async Task<PlayTurnCompanionState> GetOrCreateStateAsync(
@@ -474,7 +483,10 @@ public sealed class PlayTurnCompanionService
         bool preserveQueue = false,
         PlayReplayAdvanceReceipt? advanceReceipt = null)
     {
-        PlayResumeState? replayState = preserveQueue ? await ReadReplayResumeStateAsync(sessionId, cancellationToken) : null;
+        PlayResumeState? replayState = null;
+        PlayQueueSnapshot? observedSnapshot = null;
+        if (preserveQueue)
+            (replayState, observedSnapshot) = await ReadReplayResumeStateAsync(sessionId, cancellationToken);
         PlayTurnCompanionContext context = await BuildContextAsync(sessionId, role, deviceId, cancellationToken, replayState);
         PlayTurnCompanionProjection projection = PlayTurnCompanionProjector.Project(
             context,
@@ -485,6 +497,7 @@ public sealed class PlayTurnCompanionService
         // Continuation must agree with the evidence used for this response, even if
         // a checkpoint changed after enqueue completed without changing the ledger.
         bool canContinue = advanceReceipt is not null
+            && observedSnapshot == advanceReceipt.QueueSnapshot
             && snapshot == advanceReceipt.QueueSnapshot
             && context.Session == advanceReceipt.ToCursor.Session
             && replayState?.Ledger.LastKnownSequence == advanceReceipt.ToCursor.AppliedThroughSequence

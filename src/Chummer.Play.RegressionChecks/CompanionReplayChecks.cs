@@ -313,7 +313,8 @@ internal static class CompanionReplayChecks
     private static async Task ResponseObservesChangesAfterEnqueueAsync(string root)
     {
         foreach (var change in new[] { "unchanged", "scene", "revision", "runtime", "session", "sequence",
-            "older", "removed", "invalid", "checkpoint-restored", "ledger-restored", "ledger-sequence-restored" })
+            "older", "removed", "invalid", "checkpoint-restored", "ledger-restored", "ledger-sequence-restored",
+            "ledger-pending-restored", "ledger-identity-restored", "ledger-pending" })
         {
             var caseRoot = Path.Combine(root, change);
             var request = Batch(await OriginAsync(caseRoot), "response-race", "response-event");
@@ -323,6 +324,9 @@ internal static class CompanionReplayChecks
             var responseStore = new AfterCheckpointReadStore(store);
             SyncCheckpoint? expectedCheckpoint = null;
             string? committedLedger = null;
+            byte[]? expectedLedgerBytes = null;
+            byte[]? expectedCheckpointBytes = null;
+            PlayQueueSnapshot? expectedSnapshot = null;
             PlayReplayAdvanceReceipt? committedReceipt = null;
             var queue = new AfterReplayEnqueueQueue(new BrowserSessionOfflineQueueService(ledger, cache), async result =>
             {
@@ -332,6 +336,11 @@ internal static class CompanionReplayChecks
                 Assert(committedReceipt is not null, "enqueue must produce continuation before the response race");
                 var originalLedger = await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session));
                 committedLedger = originalLedger.GetRawText();
+                var originalLedgerBytes = (await ReadStoredEntryBytesAsync(caseRoot, PlayBrowserStateKeys.Ledger(Session)))!;
+                var originalCheckpointBytes = (await ReadStoredEntryBytesAsync(caseRoot, PlayBrowserStateKeys.Checkpoint(Session)))!;
+                expectedLedgerBytes = originalLedgerBytes;
+                var committedSnapshot = committedReceipt!.QueueSnapshot;
+                expectedSnapshot = committedSnapshot;
                 var checkpoint = result.Checkpoint;
                 var changed = checkpoint with
                 {
@@ -345,30 +354,54 @@ internal static class CompanionReplayChecks
                 if (change == "removed") await store.RemoveAsync(PlayBrowserStateKeys.Checkpoint(Session));
                 else if (change is "session" or "older" or "invalid")
                     await store.SetAsync(PlayBrowserStateKeys.Checkpoint(Session), changed);
-                else if (change is not "unchanged" and not "ledger-restored" and not "ledger-sequence-restored")
+                else if (change != "unchanged" && !change.StartsWith("ledger-", StringComparison.Ordinal))
                     await cache.SetCheckpointAsync(changed);
                 expectedCheckpoint = change == "removed" ? null : changed;
+                expectedCheckpointBytes = await ReadStoredEntryBytesAsync(caseRoot, PlayBrowserStateKeys.Checkpoint(Session));
                 if (change == "checkpoint-restored")
                 {
                     expectedCheckpoint = checkpoint;
-                    responseStore.AfterRead = () => store.SetAsync(PlayBrowserStateKeys.Checkpoint(Session), checkpoint);
+                    expectedCheckpointBytes = originalCheckpointBytes;
+                    responseStore.AfterRead = () => File.WriteAllBytesAsync(
+                        StoredEntryPath(caseRoot, PlayBrowserStateKeys.Checkpoint(Session)), originalCheckpointBytes);
                 }
-                if (change is "ledger-restored" or "ledger-sequence-restored")
+                if (change.StartsWith("ledger-", StringComparison.Ordinal))
                 {
+                    if (change == "ledger-identity-restored")
+                        await ledger.AcknowledgePendingEventsAsync(Session, 1);
                     await ledger.AppendPendingEventsAsync(Session,
                         change == "ledger-restored" ? "next-scene" : checkpoint.SceneId, checkpoint.SceneRevision,
                         checkpoint.ProjectionFingerprint, [Text],
                         checkpoint.AppliedThroughSequence + (change == "ledger-sequence-restored" ? 1 : 0));
-                    responseStore.AfterRead = () => store.SetAsync(PlayBrowserStateKeys.Ledger(Session), originalLedger);
+                    var changedSnapshot = await ledger.ReadQueueSnapshotAsync(Session);
+                    Assert(changedSnapshot is not null && changedSnapshot.Token != committedSnapshot.Token,
+                        "intervening work must change queue identity: " + change);
+                    if (change == "ledger-identity-restored")
+                        Assert(changedSnapshot!.LastKnownSequence == committedSnapshot.LastKnownSequence
+                            && changedSnapshot.PendingEventCount == committedSnapshot.PendingEventCount,
+                            "replacement must preserve sequence and count while changing identity");
+                    if (change == "ledger-pending")
+                    {
+                        expectedLedgerBytes = await ReadStoredEntryBytesAsync(caseRoot, PlayBrowserStateKeys.Ledger(Session));
+                        committedLedger = (await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session))).GetRawText();
+                        expectedSnapshot = changedSnapshot;
+                    }
+                    else
+                    {
+                        // Restore the exact entry. Re-serializing JsonElement can escape
+                        // typed timestamp text differently and is not a byte restoration.
+                        responseStore.AfterRead = () => File.WriteAllBytesAsync(
+                            StoredEntryPath(caseRoot, PlayBrowserStateKeys.Ledger(Session)), originalLedgerBytes);
+                    }
                 }
             });
-            var service = new PlayTurnCompanionService(responseStore, ledger,
+            var service = new PlayTurnCompanionService(responseStore, new BrowserSessionEventLogStore(responseStore),
                 new BrowserSessionOfflineCacheService(responseStore), queue);
             var response = await service.ReplayClientQueueAsync(Session, PlaySurfaceRole.Player, request, "owner-a");
             AssertAck(response, request);
-            Assert(response.AcceptedEventCount == 1 && response.PendingQueueCount == 1,
+            Assert(response.AcceptedEventCount == 1 && response.PendingQueueCount == (change == "ledger-pending" ? 2 : 1),
                 "the confirmed original event must remain acknowledged: " + change);
-            Assert(response.QueueSnapshot == committedReceipt!.QueueSnapshot,
+            Assert(response.QueueSnapshot == expectedSnapshot,
                 "the response race must leave the final ledger snapshot unchanged: " + change);
             Assert(change == "unchanged" ? response.AdvanceReceipt == committedReceipt : response.AdvanceReceipt is null,
                 "continuation must agree with the state observed for the response: " + change);
@@ -376,6 +409,14 @@ internal static class CompanionReplayChecks
                 && await store.GetAsync<SyncCheckpoint>(PlayBrowserStateKeys.Checkpoint(Session)) == expectedCheckpoint
                 && responseStore.WriteCount == 0,
                 "response construction must preserve stored work without silent writes: " + change);
+            var finalLedgerBytes = await ReadStoredEntryBytesAsync(caseRoot, PlayBrowserStateKeys.Ledger(Session));
+            var finalCheckpointBytes = await ReadStoredEntryBytesAsync(caseRoot, PlayBrowserStateKeys.Checkpoint(Session));
+            Assert(expectedLedgerBytes is not null && finalLedgerBytes is not null
+                && finalLedgerBytes.SequenceEqual(expectedLedgerBytes),
+                "response must preserve exact ledger entry bytes: " + change);
+            Assert(expectedCheckpointBytes is null ? finalCheckpointBytes is null
+                : finalCheckpointBytes is not null && finalCheckpointBytes.SequenceEqual(expectedCheckpointBytes),
+                "response must preserve exact checkpoint entry bytes: " + change);
         }
     }
 
@@ -518,6 +559,16 @@ internal static class CompanionReplayChecks
         var store = new FileSystemBrowserKeyValueStore(root);
         return ((await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Ledger(Session))).GetRawText(),
             (await store.GetAsync<JsonElement>(PlayBrowserStateKeys.Checkpoint(Session))).GetRawText());
+    }
+
+    private static string StoredEntryPath(string root, string key)
+        => Path.Combine(root, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(key))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".json");
+
+    private static async Task<byte[]?> ReadStoredEntryBytesAsync(string root, string key)
+    {
+        var path = StoredEntryPath(root, key);
+        return File.Exists(path) ? await File.ReadAllBytesAsync(path) : null;
     }
 
     private sealed class AfterReplayEnqueueQueue(

@@ -42,6 +42,18 @@ public sealed class BrowserSessionEventLogStore : IPlayEventLogStore
             return stored?.QueueSnapshotToken is null ? null : ToSnapshot(stored);
         }, cancellationToken);
 
+    // Keep response evidence and its opaque queue identity from the same read.
+    // Unlike GetQueueSnapshotAsync, this must not migrate a legacy ledger.
+    internal Task<(OfflineLedgerEnvelope? Ledger, PlayQueueSnapshot? Snapshot)> ReadReplayViewAsync(
+        string sessionId, CancellationToken cancellationToken = default)
+        => WithLedgerLockAsync<(OfflineLedgerEnvelope?, PlayQueueSnapshot?)>(sessionId, async () =>
+        {
+            var stored = await ReadReplayStateAsync(sessionId, cancellationToken);
+            return stored is null
+                ? (await GetValidatedExistingAsync(sessionId, cancellationToken), null)
+                : (stored.Ledger, stored.QueueSnapshotToken is null ? null : ToSnapshot(stored));
+        }, cancellationToken);
+
     public Task<PlayQueueAcknowledgement> AcknowledgeQueueSnapshotAsync(
         PlaySyncRequest request, string? snapshotToken, CancellationToken cancellationToken = default)
     {
