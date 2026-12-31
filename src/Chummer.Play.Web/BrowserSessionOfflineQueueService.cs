@@ -101,9 +101,18 @@ public sealed class BrowserSessionOfflineQueueService
                 Math.Max(appliedThroughSequence, ledger.LastKnownSequence), DateTimeOffset.UtcNow);
             // A failure here leaves the committed receipt available to the identical retry.
             // An exact accepted retry does not mutate checkpoint or ledger provenance.
-            if (appended) await _offlineCacheService.SetCheckpointAsync(checkpoint, cancellationToken);
+            var advanceReceipt = result.AdvanceReceipt;
+            if (appended)
+            {
+                if (_offlineCacheService is BrowserSessionOfflineCacheService browserCache)
+                {
+                    if (!await browserCache.TryAdvanceReplayCheckpointAsync(checkpoint, cancellationToken))
+                        advanceReceipt = null;
+                }
+                else await _offlineCacheService.SetCheckpointAsync(checkpoint, cancellationToken);
+            }
             // Acknowledgement still targets the ledger version, not checkpoint high-water.
-            return new OfflineQueueEnqueueResult(ledger, checkpoint, ledger.LastKnownSequence);
+            return new OfflineQueueEnqueueResult(ledger, checkpoint, ledger.LastKnownSequence, advanceReceipt);
         }
         finally
         {

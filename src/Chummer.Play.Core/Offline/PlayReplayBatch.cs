@@ -9,9 +9,22 @@ public sealed record PlayReplayEvent(string EventId, string Text);
 
 public sealed record PlayReplayBatch(
     string BatchId, IReadOnlyList<PlayReplayEvent> Events,
-    [property: JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor? OriginCursor = null);
+    [property: JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor? OriginCursor = null,
+    PlayReplayAdvanceReceipt? CommittedAdvance = null,
+    PlayReplayContinuation? Continuation = null);
 
-public sealed record PlayReplayAppendResult(OfflineLedgerEnvelope Ledger, int AppendedEventCount);
+public sealed record PlayReplayContinuation(string BatchId, string SnapshotToken);
+
+// Server-authored evidence, persisted atomically with the batch. Never accepted
+// from the companion request. The snapshot fences same-sequence timeline writes.
+public sealed record PlayReplayAdvanceReceipt(
+    string BatchId, string WriterScope,
+    [property: JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor FromCursor,
+    [property: JsonConverter(typeof(ReplayOriginConverter))] EngineSessionCursor ToCursor,
+    PlayQueueSnapshot QueueSnapshot);
+
+public sealed record PlayReplayAppendResult(OfflineLedgerEnvelope Ledger, int AppendedEventCount,
+    PlayReplayAdvanceReceipt? AdvanceReceipt = null);
 
 // Missing sequence and an explicitly observed zero must remain distinct, both
 // on the POST and when a persisted receipt is read after a restart.
